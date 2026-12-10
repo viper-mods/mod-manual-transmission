@@ -23,7 +23,7 @@ source = "git+https://github.com/viper-community/viper?rev=8711262fd0f5dbda36cbc
 
 [[package]]
 name = "viper-manual-transmission"
-version = "0.4.9"
+version = "0.4.10"
 dependencies = [
  "viper",
  "viper-rt",

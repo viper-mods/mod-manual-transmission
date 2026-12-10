@@ -198,6 +198,26 @@ const EXHAUST_TRANS_SIGS: [[u8; 13]; 2] = [
 const SLIP_CLUTCH: f32 = 0.75;
 /// Roll coal needs this much free-rev throttle (the game's own slip rule uses > 0.5).
 const ROLL_COAL_MIN_THROTTLE: f32 = 0.55;
+/// v0.4.10 menu "Roll Coal": Off (game's own smoke), Free-rev only (0.4.9), Load-based (default).
+const ROLL_COAL_OFF: u8 = 0;
+const ROLL_COAL_FREE_REV: u8 = 1;
+const ROLL_COAL_LOAD: u8 = 2;
+/// v0.4.10 menu "Smoke Intensity" steps (percent of the smoke value the exhaust effect gets).
+const SMOKE_INTENSITY_STEPS: [u32; 6] = [25, 50, 75, 100, 150, 200];
+/// Engine load: acceleration demand (measured forward acceleration plus g * slope) that counts as
+/// full load. About 0.4 g, a hard launch for a road car.
+const LOAD_ACCEL_REF: f32 = 4.0;
+/// Load below this gives no smoke (light cruising); the rest is stretched over 0..1.
+const LOAD_SMOKE_FLOOR: f32 = 0.18;
+/// Forward acceleration low-pass time constant (s); the physics step is ~16 ms and noisy.
+const LOAD_ACCEL_TAU_S: f32 = 0.25;
+/// In-gear smoke smoothing: rise / fall time constants (s). Fall is short so a lift-off clears it.
+const SMOKE_RISE_TAU_S: f32 = 0.08;
+const SMOKE_FALL_TAU_S: f32 = 0.12;
+/// The exhaust effects use the published load only while the gearbox hook refreshed it this recently.
+const SMOKE_LOAD_FRESH_MS: u64 = 250;
+/// `smoke load=` log line period while the load-based smoke is active.
+const SMOKE_LOG_PERIOD_MS: u64 = 1000;
 /// Lift-off pop: armed once the throttle reached this while free-revving...
 const POP_ARM_THROTTLE: f32 = 0.5;
 /// ...fires when it drops to this...
@@ -242,8 +262,34 @@ static HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
 static AUDIO_HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
 /// v0.4.9: the exhaust-effect (roll coal) redirects are in place.
 static EXHAUST_FX_HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
-/// v0.4.9: menu "Roll Coal (black smoke)".
-static ROLL_COAL_ENABLED: AtomicBool = AtomicBool::new(true);
+/// v0.4.10: menu "Roll Coal" (`ROLL_COAL_*`).
+static ROLL_COAL_MODE: AtomicU8 = AtomicU8::new(ROLL_COAL_LOAD);
+/// v0.4.10: menu "Smoke Intensity" in percent.
+static SMOKE_INTENSITY_PCT: AtomicU32 = AtomicU32::new(100);
+/// v0.4.10 engine load, written by the gearbox hook every physics step for the player's car.
+static SMOKE_LOAD_BITS: AtomicU32 = AtomicU32::new(0);
+/// Smoothed smoke value (after the floor and the intensity) the exhaust effects get in gear.
+static SMOKE_OUT_BITS: AtomicU32 = AtomicU32::new(0);
+static SMOKE_LOAD_MS: AtomicU64 = AtomicU64::new(0);
+/// Time of the last acceleration / smoothing sample (the hook runs several sub-steps per ms tick).
+static SMOKE_SAMPLE_MS: AtomicU64 = AtomicU64::new(0);
+static SMOKE_PREV_SPEED_BITS: AtomicU32 = AtomicU32::new(0);
+static SMOKE_ACCEL_BITS: AtomicU32 = AtomicU32::new(0);
+/// For the `smoke load=` line: physics throttle, rev ratio, gear, slope term (m/s^2), clutch.
+static SMOKE_DBG_THROTTLE_BITS: AtomicU32 = AtomicU32::new(0);
+static SMOKE_DBG_RPM_BITS: AtomicU32 = AtomicU32::new(0);
+static SMOKE_DBG_GEAR: AtomicI32 = AtomicI32::new(0);
+static SMOKE_DBG_GRADE_BITS: AtomicU32 = AtomicU32::new(0);
+static SMOKE_DBG_CLUTCH_BITS: AtomicU32 = AtomicU32::new(0);
+/// What `VehicleControl_GetThrottle` returned at the last exhaust read for the player's car.
+static SMOKE_DBG_FX_REAL_BITS: AtomicU32 = AtomicU32::new(0);
+/// Exhaust reads / slip stand-ins since the last `smoke load=` line.
+static SMOKE_LOG_READS: AtomicU32 = AtomicU32::new(0);
+static SMOKE_LOG_SLIP: AtomicU32 = AtomicU32::new(0);
+static SMOKE_LOG_LAST_MS: AtomicU64 = AtomicU64::new(0);
+/// Peak engine load during the current free-rev, and per release (x100).
+static HOOK_LOAD_PEAK_BITS: AtomicU32 = AtomicU32::new(0);
+static HOOK_REV_RELEASE_LOAD: AtomicU32 = AtomicU32::new(0);
 /// v0.4.9: stand-in transmission component for the exhaust slip rule (only `+0x68` is read).
 #[repr(C, align(16))]
 struct SlipStandIn([f32; 32]);
@@ -575,6 +621,7 @@ const ROW_TRANS_MODE: usize = 15;
 const ROW_START_GEAR: usize = 16;
 const ROW_FREE_REV_POPS: usize = 17;
 const ROW_ROLL_COAL: usize = 18;
+const ROW_SMOKE_INTENSITY: usize = 19;
 
 // ---------------------------------------------------------------------------
 // Low-level verified memory & physics-hook helpers
@@ -1445,6 +1492,11 @@ fn poll_controls_from_physics(now_ms: u64, mut mode: u8) -> PhysicsInputSnapshot
         );
         HOOK_REV_RELEASE_SMOKE_READS.store(HOOK_EXHAUST_FX_READS.swap(0, Ordering::Relaxed), Ordering::Release);
         HOOK_REV_RELEASE_SLIP_READS.store(HOOK_EXHAUST_SLIP_READS.swap(0, Ordering::Relaxed), Ordering::Release);
+        let load = f32::from_bits(HOOK_LOAD_PEAK_BITS.swap(0, Ordering::Relaxed));
+        HOOK_REV_RELEASE_LOAD.store(
+            if load.is_finite() { (load.clamp(0.0, 1.0) * 100.0) as u32 } else { 0 },
+            Ordering::Release,
+        );
         HOOK_REV_RELEASE_SEQ.fetch_add(1, Ordering::AcqRel);
     }
     if revving && !was_revving {
@@ -1452,6 +1504,7 @@ fn poll_controls_from_physics(now_ms: u64, mut mode: u8) -> PhysicsInputSnapshot
         HOOK_EXHAUST_FX_THROTTLE_PEAK_BITS.store(0, Ordering::Relaxed);
         HOOK_EXHAUST_FX_READS.store(0, Ordering::Relaxed);
         HOOK_EXHAUST_SLIP_READS.store(0, Ordering::Relaxed);
+        HOOK_LOAD_PEAK_BITS.store(0, Ordering::Relaxed);
         let bits = rev_trace_bits(
             rt_vals,
             pad_rt,
@@ -2076,6 +2129,9 @@ extern "C" fn hooked_transmission_update(
             }
         }
 
+        // v0.4.10: engine load for the roll-coal smoke (reads only).
+        update_smoke_load(trans, mode, eff_throttle, idle_omega, max_omega, now_ms);
+
         // Publish live 60 Hz RPM & speed and push silky-smooth tachometer updates to Scaleform.
         publish_live_hud_from_physics(now_ms, idle_omega, max_omega);
     }
@@ -2237,52 +2293,197 @@ extern "C" fn hooked_audio_throttle(ctrl: usize) -> f32 {
     t
 }
 
-/// v0.4.9: roll coal applies to this control: the player's car, free-revving, toggle on.
-fn roll_coal_active(ctrl: usize) -> bool {
-    ctrl != 0
-        && ctrl == TARGET_CTRL_PTR.load(Ordering::Acquire)
-        && ROLL_COAL_ENABLED.load(Ordering::Relaxed)
-        && HOOK_MODE.load(Ordering::Acquire) == HOOK_MODE_DISENGAGED
-        && HOOK_FREE_REV_ACTIVE.load(Ordering::Acquire)
+/// v0.4.10: the smoke value the exhaust effects get for this control instead of `real`, or `None`
+/// to leave the game's read alone. Free-revving (Neutral / clutch-in): the driver's free-rev
+/// throttle, as in 0.4.9 (both modes). In gear with "Load-based": the smoothed engine-load smoke
+/// the gearbox hook publishes. Off, other cars, or no fresh load: the game's own value.
+fn roll_coal_smoke(ctrl: usize, real: f32) -> Option<f32> {
+    if ctrl == 0 || ctrl != TARGET_CTRL_PTR.load(Ordering::Acquire) {
+        return None;
+    }
+    let roll = ROLL_COAL_MODE.load(Ordering::Relaxed);
+    if roll == ROLL_COAL_OFF {
+        return None;
+    }
+    let intensity = SMOKE_INTENSITY_PCT.load(Ordering::Relaxed) as f32 / 100.0;
+    match HOOK_MODE.load(Ordering::Acquire) {
+        HOOK_MODE_DISENGAGED if HOOK_FREE_REV_ACTIVE.load(Ordering::Acquire) => {
+            let t = audio_free_rev_throttle(real, f32::from_bits(HOOK_FREE_REV_THROTTLE_BITS.load(Ordering::Relaxed)));
+            Some((t * intensity).clamp(0.0, 1.0))
+        }
+        HOOK_MODE_LOCKED_GEAR | HOOK_MODE_AUTO_RANGE if roll == ROLL_COAL_LOAD => {
+            let at = SMOKE_LOAD_MS.load(Ordering::Acquire);
+            if at == 0 || sys::now_ms().saturating_sub(at) > SMOKE_LOAD_FRESH_MS {
+                return None;
+            }
+            let v = f32::from_bits(SMOKE_OUT_BITS.load(Ordering::Relaxed));
+            Some(if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 })
+        }
+        _ => None,
+    }
 }
 
-/// v0.4.9: the exhaust effects' throttle (roll coal). Same rule as the engine sound: while
-/// free-revving the player's car the effects get the driver's throttle, otherwise exactly what the
-/// game would read.
+/// v0.4.9/v0.4.10: the exhaust effects' throttle (roll coal). Only these four reads change; the
+/// `KEY_THROTTLE` channel and every other reader (physics, AI, audio outside free-rev) are untouched.
 extern "C" fn hooked_exhaust_fx_throttle(ctrl: usize) -> f32 {
     // SAFETY: `GET_THROTTLE_SIG` verified before the call sites were redirected.
     let orig: extern "C" fn(usize) -> f32 = unsafe { core::mem::transmute(game_addr(GET_THROTTLE_RVA)) };
     let real = orig(ctrl);
     if ctrl != 0 && ctrl == TARGET_CTRL_PTR.load(Ordering::Acquire) {
         HOOK_EXHAUST_FX_READS.fetch_add(1, Ordering::Relaxed);
+        SMOKE_LOG_READS.fetch_add(1, Ordering::Relaxed);
+        SMOKE_DBG_FX_REAL_BITS.store(real.to_bits(), Ordering::Relaxed);
     }
-    if !roll_coal_active(ctrl) {
+    let Some(t) = roll_coal_smoke(ctrl, real) else {
         return real;
-    }
-    let t = audio_free_rev_throttle(real, f32::from_bits(HOOK_FREE_REV_THROTTLE_BITS.load(Ordering::Relaxed)));
+    };
     if t > 0.0 {
         HOOK_EXHAUST_FX_THROTTLE_PEAK_BITS.fetch_max(t.to_bits(), Ordering::Relaxed);
     }
     t
 }
 
-/// v0.4.9: the slip rule's transmission lookup. While roll coal applies and the free-rev throttle
-/// is high, the stand-in (clutch slipping) so diesel smoke fires as on a hard launch; otherwise
-/// the game's own component.
+/// v0.4.9/v0.4.10: the slip rule's transmission lookup. While the roll-coal smoke value is high
+/// (free-rev or, load-based, a hard pull in gear), the stand-in (clutch slipping), so effects that
+/// only smoke on a slipping clutch fire too; otherwise the game's own component.
 extern "C" fn hooked_exhaust_trans_lookup(id: u32) -> usize {
     // SAFETY: the call-site signatures (`EXHAUST_TRANS_SIGS`) were verified before redirecting;
     // they encode both targets.
     let get_trans: extern "C" fn(u32) -> usize = unsafe { core::mem::transmute(game_addr(GET_TRANS_COMP_RVA)) };
     let get_ctrl: extern "C" fn(u32) -> usize = unsafe { core::mem::transmute(game_addr(GET_CTRL_RVA)) };
     let real = get_trans(id);
-    if real != 0
-        && roll_coal_active(get_ctrl(id))
-        && f32::from_bits(HOOK_FREE_REV_THROTTLE_BITS.load(Ordering::Relaxed)) >= ROLL_COAL_MIN_THROTTLE
-    {
+    if real != 0 && roll_coal_smoke(get_ctrl(id), 0.0).is_some_and(|v| v >= ROLL_COAL_MIN_THROTTLE) {
         HOOK_EXHAUST_SLIP_READS.fetch_add(1, Ordering::Relaxed);
+        SMOKE_LOG_SLIP.fetch_add(1, Ordering::Relaxed);
         return &SLIP_STAND_IN as *const SlipStandIn as usize;
     }
     real
+}
+
+/// v0.4.10 pure: engine load 0..1 from what the car is doing. `throttle` is what the gearbox got
+/// (the real throttle), `rpm_norm` the rev ratio (idle 0, redline 1), `gear` 1..=`top_gear`
+/// (reverse counts as 1st), `demand` the measured forward acceleration plus g * slope (m/s^2).
+/// load = throttle * clamp01(0.45 * revs * gear + 0.45 * demand / LOAD_ACCEL_REF + 0.2 * throttle),
+/// with revs = 0.35 + 0.65 * rpm_norm and gear = 1.0 in 1st down to 0.7 in top.
+fn engine_load(throttle: f32, rpm_norm: f32, gear: i32, top_gear: i32, demand: f32) -> f32 {
+    let fin = |v: f32| if v.is_finite() { v } else { 0.0 };
+    let t = fin(throttle).abs().clamp(0.0, 1.0);
+    if t <= 0.0 {
+        return 0.0;
+    }
+    let r = fin(rpm_norm).clamp(0.0, 1.0);
+    let top = top_gear.max(1);
+    let g = gear.clamp(1, top);
+    let gear_f = if top > 1 { 1.0 - 0.3 * (g - 1) as f32 / (top - 1) as f32 } else { 1.0 };
+    let revs = (0.35 + 0.65 * r) * gear_f;
+    let d = (fin(demand) / LOAD_ACCEL_REF).clamp(0.0, 1.0);
+    t * (0.45 * revs + 0.45 * d + 0.2 * t).clamp(0.0, 1.0)
+}
+
+/// v0.4.10 pure: smoke value for a load: nothing below `LOAD_SMOKE_FLOOR`, then linear, times the
+/// intensity, clamped to the effect's 0..1 evolution.
+fn load_to_smoke(load: f32, intensity: f32) -> f32 {
+    let l = if load.is_finite() { load.clamp(0.0, 1.0) } else { 0.0 };
+    let i = if intensity.is_finite() { intensity.max(0.0) } else { 1.0 };
+    (((l - LOAD_SMOKE_FLOOR) / (1.0 - LOAD_SMOKE_FLOOR)).max(0.0) * i).clamp(0.0, 1.0)
+}
+
+/// v0.4.10: one physics step of the engine-load estimate for the player's car (gearbox hook, after
+/// the game's `CTransmission::Update`). Reads only; publishes the load and the smoothed smoke.
+fn update_smoke_load(trans: usize, mode: u8, eff_throttle: f32, idle_omega: f32, max_omega: f32, now_ms: u64) {
+    SMOKE_LOAD_MS.store(now_ms, Ordering::Release);
+    // Sample the speed at most every 25 ms: the hook runs several physics sub-steps inside one
+    // millisecond tick, where a speed derivative would divide by zero.
+    let (fwd_speed, fwd_z) = read_live_veh_motion();
+    let last_ms = SMOKE_SAMPLE_MS.load(Ordering::Relaxed);
+    let since = now_ms.saturating_sub(last_ms);
+    let mut accel = f32::from_bits(SMOKE_ACCEL_BITS.load(Ordering::Relaxed));
+    if !accel.is_finite() {
+        accel = 0.0;
+    }
+    // `dt` > 0 only on a sample step; smoothing below also steps only then.
+    let mut dt = 0.0f32;
+    if last_ms == 0 || since > 300 {
+        SMOKE_SAMPLE_MS.store(now_ms, Ordering::Relaxed);
+        SMOKE_PREV_SPEED_BITS.store(fwd_speed.to_bits(), Ordering::Relaxed);
+        accel = 0.0;
+    } else if since >= 25 {
+        dt = since as f32 / 1000.0;
+        SMOKE_SAMPLE_MS.store(now_ms, Ordering::Relaxed);
+        let prev_speed = f32::from_bits(SMOKE_PREV_SPEED_BITS.swap(fwd_speed.to_bits(), Ordering::Relaxed));
+        if prev_speed.is_finite() && fwd_speed.is_finite() {
+            let raw = ((fwd_speed - prev_speed) / dt).clamp(-30.0, 30.0);
+            accel += (raw - accel) * (dt / (LOAD_ACCEL_TAU_S + dt));
+        }
+    }
+    SMOKE_ACCEL_BITS.store(accel.to_bits(), Ordering::Relaxed);
+
+    let c_eng = HOOK_CENGINE_PTR.load(Ordering::Acquire);
+    let rpm_norm = if plausible(c_eng) {
+        // SAFETY: `c_eng` is the player's live `CEngine` published by the gearbox hook.
+        let (cur, eng_max, eng_idle) = unsafe {
+            (
+                engine::rd::<f32>(c_eng + CENGINE_OMEGA_OFF),
+                engine::rd::<f32>(c_eng + CENGINE_MAX_OMEGA_OFF),
+                engine::rd::<f32>(c_eng + CENGINE_IDLE_OMEGA_OFF),
+            )
+        };
+        resolve_engine_omega_bounds(eng_idle, eng_max, idle_omega, max_omega)
+            .map(|(lo, hi)| ((cur - lo) / (hi - lo)).clamp(0.0, 1.0))
+            .unwrap_or(0.0)
+    } else {
+        0.0
+    };
+    // SAFETY: `trans` is the live `CTransmission*` the game just updated.
+    let (cur_idx, first_fwd, rev_idx, num, clutch) = unsafe {
+        (
+            engine::rd::<i32>(trans + TRANS_CURRENT_GEAR_OFF),
+            engine::rd::<i32>(trans + TRANS_FIRST_FWD_IDX_OFF),
+            engine::rd::<i32>(trans + TRANS_REV_GEAR_IDX_OFF),
+            engine::rd::<i32>(trans + TRANS_NUM_GEARS_OFF),
+            engine::rd::<f32>(trans + TRANS_CLUTCH_OFF),
+        )
+    };
+    let reverse = rev_idx >= 0 && cur_idx == rev_idx;
+    let gear = if reverse { 1 } else { cur_idx - first_fwd + 1 };
+    let top_gear = (num - first_fwd).max(1);
+    let dir = if reverse { -1.0 } else { 1.0 };
+    let grade = 9.81 * fwd_z * dir;
+    let demand = accel * dir + grade;
+
+    let load = if mode == HOOK_MODE_DISENGAGED {
+        if HOOK_FREE_REV_ACTIVE.load(Ordering::Acquire) {
+            f32::from_bits(HOOK_FREE_REV_THROTTLE_BITS.load(Ordering::Relaxed)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    } else {
+        engine_load(eff_throttle, rpm_norm, gear, top_gear, demand)
+    };
+    if load > 0.0 && mode == HOOK_MODE_DISENGAGED {
+        HOOK_LOAD_PEAK_BITS.fetch_max(load.to_bits(), Ordering::Relaxed);
+    }
+    let intensity = SMOKE_INTENSITY_PCT.load(Ordering::Relaxed) as f32 / 100.0;
+    let target = if mode == HOOK_MODE_DISENGAGED { 0.0 } else { load_to_smoke(load, intensity) };
+    let prev = f32::from_bits(SMOKE_OUT_BITS.load(Ordering::Relaxed));
+    let prev = if prev.is_finite() { prev } else { 0.0 };
+    let out = if last_ms == 0 || since > 300 {
+        target
+    } else if dt <= 0.0 {
+        // Between samples: a lift-off still clears at once, otherwise hold.
+        if target <= 0.0 && prev < 0.01 { 0.0 } else { prev }
+    } else {
+        let tau = if target > prev { SMOKE_RISE_TAU_S } else { SMOKE_FALL_TAU_S };
+        let v = prev + (target - prev) * (dt / (tau + dt));
+        if target <= 0.0 && v < 0.01 { 0.0 } else { v }
+    };
+    SMOKE_OUT_BITS.store(out.to_bits(), Ordering::Relaxed);
+    SMOKE_LOAD_BITS.store(load.to_bits(), Ordering::Relaxed);
+    SMOKE_DBG_THROTTLE_BITS.store(eff_throttle.to_bits(), Ordering::Relaxed);
+    SMOKE_DBG_RPM_BITS.store(rpm_norm.to_bits(), Ordering::Relaxed);
+    SMOKE_DBG_GEAR.store(if mode == HOOK_MODE_DISENGAGED { 0 } else if reverse { -1 } else { gear }, Ordering::Relaxed);
+    SMOKE_DBG_GRADE_BITS.store(grade.to_bits(), Ordering::Relaxed);
+    SMOKE_DBG_CLUTCH_BITS.store(clutch.to_bits(), Ordering::Relaxed);
 }
 
 /// Pure: what the engine sound hears while free-revving: the game's value or the driver's
@@ -3516,8 +3717,9 @@ struct State {
     rev_limiter: bool,
     /// v0.4.8: exhaust backfire on a high-rev lift-off in Neutral / clutch-in.
     free_rev_pops: bool,
-    /// v0.4.9: the game's engine smoke follows the free-rev throttle.
-    roll_coal: bool,
+    /// v0.4.10: roll coal mode (`ROLL_COAL_*`) and smoke intensity (percent).
+    roll_coal: u8,
+    smoke_intensity: u32,
     pop_armed: bool,
     last_pop_ms: u64,
     shift_throttle_cut: bool,
@@ -3613,7 +3815,8 @@ impl State {
             speed_units: SpeedUnits::Mph,
             rev_limiter: true,
             free_rev_pops: true,
-            roll_coal: true,
+            roll_coal: ROLL_COAL_LOAD,
+            smoke_intensity: 100,
             pop_armed: false,
             last_pop_ms: 0,
             shift_throttle_cut: true,
@@ -3697,8 +3900,20 @@ impl State {
         HOOK_HUD_SPEED_UNITS.store(self.speed_units as u8, Ordering::Relaxed);
         self.rev_limiter = s.get_bool("mt.rev_limiter").unwrap_or(true);
         self.free_rev_pops = s.get_bool("mt.free_rev_pops").unwrap_or(true);
-        self.roll_coal = s.get_bool("mt.roll_coal").unwrap_or(true);
-        ROLL_COAL_ENABLED.store(self.roll_coal, Ordering::Relaxed);
+        // 0.4.9 saved an on/off toggle; Off stays Off, On becomes the new default (Load-based).
+        self.roll_coal = match s.get_i64("mt.roll_coal_mode") {
+            Some(v) if (0..=2).contains(&v) => v as u8,
+            _ => match s.get_bool("mt.roll_coal") {
+                Some(false) => ROLL_COAL_OFF,
+                _ => ROLL_COAL_LOAD,
+            },
+        };
+        ROLL_COAL_MODE.store(self.roll_coal, Ordering::Relaxed);
+        self.smoke_intensity = match s.get_i64("mt.smoke_intensity") {
+            Some(v) if (0..=200).contains(&v) && SMOKE_INTENSITY_STEPS.contains(&(v as u32)) => v as u32,
+            _ => 100,
+        };
+        SMOKE_INTENSITY_PCT.store(self.smoke_intensity, Ordering::Relaxed);
         self.shift_throttle_cut = s.get_bool("mt.shift_throttle_cut").unwrap_or(true);
         HOOK_SHIFT_THROTTLE_CUT.store(self.shift_throttle_cut, Ordering::Relaxed);
         self.engine_braking = match s.get_i64("mt.engine_braking_mode") {
@@ -3742,7 +3957,9 @@ impl State {
         let _ = s.set("mt.units", self.speed_units as i64);
         let _ = s.set("mt.rev_limiter", self.rev_limiter);
         let _ = s.set("mt.free_rev_pops", self.free_rev_pops);
-        let _ = s.set("mt.roll_coal", self.roll_coal);
+        let _ = s.set("mt.roll_coal", self.roll_coal != ROLL_COAL_OFF);
+        let _ = s.set("mt.roll_coal_mode", self.roll_coal as i64);
+        let _ = s.set("mt.smoke_intensity", self.smoke_intensity as i64);
         let _ = s.set("mt.shift_throttle_cut", self.shift_throttle_cut);
         let _ = s.set("mt.engine_braking_mode", self.engine_braking as i64);
         let _ = s.set("mt.clutch_creep_mode", self.clutch_creep as i64);
@@ -5516,6 +5733,59 @@ fn compute_launch_bite_dv(
 
 /// v0.4.2 home-thread upkeep: logs each new clutch press traced by the 60 Hz poller, and checks
 /// every [`PS_NAMES_CHECK_MS`] whether a PlayStation controller mod runs (button names).
+/// v0.4.10: `smoke load=` line about once a second while the roll-coal smoke has something to do
+/// for the player's car (a fresh load estimate and either some load or some smoke).
+fn log_smoke_load(now: u64) {
+    let roll = ROLL_COAL_MODE.load(Ordering::Relaxed);
+    let at = SMOKE_LOAD_MS.load(Ordering::Acquire);
+    if roll == ROLL_COAL_OFF || at == 0 || sys::now_ms().saturating_sub(at) > SMOKE_LOAD_FRESH_MS {
+        return;
+    }
+    let f = |a: &AtomicU32| {
+        let v = f32::from_bits(a.load(Ordering::Relaxed));
+        if v.is_finite() { v } else { 0.0 }
+    };
+    let load = f(&SMOKE_LOAD_BITS);
+    let smoke_now = roll_coal_smoke(TARGET_CTRL_PTR.load(Ordering::Acquire), f(&SMOKE_DBG_FX_REAL_BITS));
+    if load < 0.05 && smoke_now.unwrap_or(0.0) <= 0.0 {
+        return;
+    }
+    let last = SMOKE_LOG_LAST_MS.load(Ordering::Relaxed);
+    if last != 0 && now.saturating_sub(last) < SMOKE_LOG_PERIOD_MS {
+        return;
+    }
+    SMOKE_LOG_LAST_MS.store(now, Ordering::Relaxed);
+    let mode = match HOOK_MODE.load(Ordering::Acquire) {
+        HOOK_MODE_DISENGAGED => "free-rev",
+        HOOK_MODE_LOCKED_GEAR => "gear",
+        HOOK_MODE_AUTO_RANGE => "auto",
+        _ => "off",
+    };
+    let (speed, _) = read_live_veh_motion();
+    viper::log!(
+        "manual-transmission: smoke load={:.2} smoke={} throttle={:.2} fx_throttle_real={:.2} rpm={:.2} gear={} accel_demand={:.2} grade={:.2} accel={:.2} speed={:.1} clutch={:.2} state={} fx_reads={} fx_slip={} roll_coal={} intensity={}%",
+        load,
+        match smoke_now {
+            Some(v) => format!("{v:.2}"),
+            None => String::from("game"),
+        },
+        f(&SMOKE_DBG_THROTTLE_BITS),
+        f(&SMOKE_DBG_FX_REAL_BITS),
+        f(&SMOKE_DBG_RPM_BITS),
+        SMOKE_DBG_GEAR.load(Ordering::Relaxed),
+        f(&SMOKE_ACCEL_BITS) + f(&SMOKE_DBG_GRADE_BITS),
+        f(&SMOKE_DBG_GRADE_BITS),
+        f(&SMOKE_ACCEL_BITS),
+        speed,
+        f(&SMOKE_DBG_CLUTCH_BITS),
+        mode,
+        SMOKE_LOG_READS.swap(0, Ordering::Relaxed),
+        SMOKE_LOG_SLIP.swap(0, Ordering::Relaxed),
+        roll_coal_label(roll),
+        SMOKE_INTENSITY_PCT.load(Ordering::Relaxed)
+    );
+}
+
 fn controller_upkeep(g: &Game<'_>, now: u64) {
     let seq = HOOK_CLUTCH_TRACE_SEQ.load(Ordering::Acquire);
     if seq != HOOK_CLUTCH_TRACE_LOGGED.swap(seq, Ordering::AcqRel) {
@@ -5533,7 +5803,7 @@ fn controller_upkeep(g: &Game<'_>, now: u64) {
     let rel_seq = HOOK_REV_RELEASE_SEQ.load(Ordering::Acquire);
     if rel_seq != HOOK_REV_RELEASE_LOGGED.swap(rel_seq, Ordering::AcqRel) {
         viper::log!(
-            "manual-transmission: free-rev release #{rel_seq}: peak_rpm={} engine_sound_throttle={:.2} sound_hook={} smoke_throttle={:.2} smoke_reads={} smoke_slip={} smoke_hook={} roll_coal={}",
+            "manual-transmission: free-rev release #{rel_seq}: peak_rpm={} engine_sound_throttle={:.2} sound_hook={} smoke_throttle={:.2} smoke_reads={} smoke_slip={} smoke_hook={} roll_coal={} load={:.2}",
             HOOK_REV_RELEASE_RPM.load(Ordering::Acquire),
             HOOK_REV_RELEASE_AUDIO.load(Ordering::Acquire) as f32 / 100.0,
             AUDIO_HOOK_INSTALLED.load(Ordering::Acquire),
@@ -5541,9 +5811,11 @@ fn controller_upkeep(g: &Game<'_>, now: u64) {
             HOOK_REV_RELEASE_SMOKE_READS.load(Ordering::Acquire),
             HOOK_REV_RELEASE_SLIP_READS.load(Ordering::Acquire),
             EXHAUST_FX_HOOK_INSTALLED.load(Ordering::Acquire),
-            ROLL_COAL_ENABLED.load(Ordering::Relaxed)
+            roll_coal_label(ROLL_COAL_MODE.load(Ordering::Relaxed)),
+            HOOK_REV_RELEASE_LOAD.load(Ordering::Acquire) as f32 / 100.0
         );
     }
+    log_smoke_load(now);
     let checked = PS_NAMES_CHECKED_MS.load(Ordering::Relaxed);
     if checked == 0 || now.saturating_sub(checked) >= PS_NAMES_CHECK_MS {
         PS_NAMES_CHECKED_MS.store(now.max(1), Ordering::Relaxed);
@@ -6598,6 +6870,15 @@ fn sync_tick_task(g: &Game<'_>, state: &Rc<RefCell<State>>) {
 // Mod Menu
 // ---------------------------------------------------------------------------
 
+/// v0.4.10 menu label for `ROLL_COAL_*`.
+fn roll_coal_label(mode: u8) -> &'static str {
+    match mode {
+        ROLL_COAL_OFF => "Off",
+        ROLL_COAL_FREE_REV => "Free-rev only",
+        _ => "Load-based",
+    }
+}
+
 struct MtMenu {
     state: Rc<RefCell<State>>,
 }
@@ -6670,8 +6951,12 @@ impl MtMenu {
                 }),
             Row::toggle("Exhaust Pops in Neutral / Clutch-In", st.free_rev_pops)
                 .description("The game's exhaust backfire when you lift off the throttle at high revs while free-revving in Neutral or with the clutch in"),
-            Row::toggle("Roll Coal (black smoke)", st.roll_coal)
-                .description("The game's exhaust smoke follows your throttle while free-revving in Neutral or with the clutch in (the car still does not creep). How much smoke, and which vehicles have it, comes from the game's vehicle effect data"),
+            Row::action("Roll Coal")
+                .detail(roll_coal_label(st.roll_coal))
+                .description("Black exhaust smoke. Load-based: smoke grows with engine load (hard acceleration, uphill, launches, high revs in a low gear, and free-revving in Neutral / clutch-in); light cruising gives none, lifting off clears it. Free-rev only: smoke only while free-revving, the game's own smoke in gear. Off: the game's own smoke. Which vehicles smoke comes from the game's vehicle effect data; the car's real throttle is never changed"),
+            Row::action("Smoke Intensity")
+                .detail(format!("{}%", st.smoke_intensity))
+                .description("Scales the roll-coal smoke (25% to 200%). Above 100% the smoke reaches full at a lower engine load"),
         ]
     }
 
@@ -6730,10 +7015,6 @@ impl MenuHandler for MtMenu {
                         st.free_rev_pops = on;
                         st.pop_armed = false;
                     }
-                    ROW_ROLL_COAL => {
-                        st.roll_coal = on;
-                        ROLL_COAL_ENABLED.store(on, Ordering::Relaxed);
-                    }
                     _ => return Ok(()),
                 },
                 Event::Selected { page: PAGE_MAIN, row } => match row {
@@ -6756,6 +7037,15 @@ impl MenuHandler for MtMenu {
                     }
                     ROW_ENGINE_BRAKING => {
                         st.engine_braking = st.engine_braking.next();
+                    }
+                    ROW_ROLL_COAL => {
+                        st.roll_coal = (st.roll_coal + 2) % 3;
+                        ROLL_COAL_MODE.store(st.roll_coal, Ordering::Relaxed);
+                    }
+                    ROW_SMOKE_INTENSITY => {
+                        let i = SMOKE_INTENSITY_STEPS.iter().position(|&v| v == st.smoke_intensity).unwrap_or(3);
+                        st.smoke_intensity = SMOKE_INTENSITY_STEPS[(i + 1) % SMOKE_INTENSITY_STEPS.len()];
+                        SMOKE_INTENSITY_PCT.store(st.smoke_intensity, Ordering::Relaxed);
                     }
                     ROW_CLUTCH_CREEP => {
                         st.clutch_creep = st.clutch_creep.next();
@@ -7002,6 +7292,31 @@ fn register(m: &mut Mod) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn engine_load_tracks_demand() {
+        // Hard pull in 2nd of 6: near full load, full smoke.
+        let hard = engine_load(1.0, 0.8, 2, 6, 3.5);
+        assert!(hard > 0.9, "{hard}");
+        assert!(load_to_smoke(hard, 1.0) > 0.85);
+        // Light cruise in 5th: low load, no smoke.
+        let cruise = engine_load(0.25, 0.3, 5, 6, 0.1);
+        assert!(cruise < LOAD_SMOKE_FLOOR, "{cruise}");
+        assert_eq!(load_to_smoke(cruise, 1.0), 0.0);
+        // Same pedal uphill (8 % grade) loads more than on the flat.
+        let flat = engine_load(0.6, 0.5, 3, 6, 0.0);
+        let hill = engine_load(0.6, 0.5, 3, 6, 9.81 * 0.08);
+        assert!(hill > flat);
+        assert!(load_to_smoke(hill, 1.0) > 0.0);
+        // Lift-off: none.
+        assert_eq!(engine_load(0.0, 0.9, 2, 6, 5.0), 0.0);
+        // Reverse throttle counts by magnitude; NaN inputs are safe.
+        assert!(engine_load(-1.0, 0.5, 1, 6, 2.0) > 0.5);
+        assert_eq!(engine_load(f32::NAN, f32::NAN, 1, 6, f32::NAN), 0.0);
+        // Intensity scales and clamps.
+        assert!(load_to_smoke(0.5, 0.5) < load_to_smoke(0.5, 1.0));
+        assert_eq!(load_to_smoke(1.0, 2.0), 1.0);
+    }
 
     #[test]
     fn disengaged_always_outputs_zero_wheel_throttle() {

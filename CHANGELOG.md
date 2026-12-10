@@ -1,5 +1,24 @@
 # Changelog
 
+## v0.4.10
+
+- **Load-based roll coal.** The exhaust smoke now follows engine load in every situation, not
+  only while free-revving. The mod works out load each physics step from your real throttle, the
+  revs, the gear (lower gears pull harder), and how hard the car is being asked to accelerate
+  (measured acceleration plus the slope). Hard acceleration, launches and uphill pulls give lots
+  of smoke; light cruising gives little or none; lifting off clears it at once. Free-revving in
+  Neutral or with the clutch in works as in 0.4.9. Vehicles whose smoke only fires on a slipping
+  clutch also smoke under high load. Only the exhaust smoke gets this value: the car's own throttle,
+  and so its driving, is unchanged. Which vehicles can smoke still comes from the game's vehicle
+  effect data.
+- Menu: "Roll Coal" is now Off / Free-rev only / Load-based (default). Free-rev only is the 0.4.9
+  behaviour; Off leaves the game's own smoke. A 0.4.9 setting of Off stays Off.
+- Menu: "Smoke Intensity" (25% to 200%, default 100%) scales the smoke; above 100% full smoke comes
+  at a lower load.
+- Log: the `free-rev release` line also shows the peak load (`load=`), and while the smoke is active
+  a `smoke load=` line about once a second shows the load, the smoke value, the real throttle,
+  revs, gear, acceleration demand, slope, clutch and how often the effect read it.
+
 ## v0.4.9
 
 - **Roll coal in Neutral and with the clutch in.** The game's exhaust smoke reads the throttle
