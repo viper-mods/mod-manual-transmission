@@ -1,0 +1,7 @@
+# What the VIper marketplace needs to know about this mod. The version is the one in Cargo.toml.
+id = "manual-transmission"
+dll = "viper_manual_transmission.dll"
+name = "Manual Transmission"
+description = "Full manual transmission for GTA VI: real gearbox hooks for R/N/1-8 manual shifting, downshift RPM blips, free-revving Neutral, auto or manual clutch with stall simulation, controller presets, an optional automatic P/R/N/D/2/1 mode, and a gear & RPM HUD."
+license = "GPL-3.0-or-later"
+abi = 2
