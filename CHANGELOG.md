@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.4.3
+
+- Built on VIper framework 9d713180: menu text that is too long now shrinks, then ends in "…".
+- No change to what the mod does or to its keys.
+
 ## v0.4.2
 
 - PlayStation controllers: with DualSense Options running, the menu names the controller buttons
