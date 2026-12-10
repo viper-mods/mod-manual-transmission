@@ -11,7 +11,7 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 [[package]]
 name = "viper"
 version = "0.2.25"
-source = "git+https://github.com/viper-community/viper?rev=8cfe83472c67231f80a38e94bcbb9b7a6249a27e#8cfe83472c67231f80a38e94bcbb9b7a6249a27e"
+source = "git+https://github.com/viper-community/viper?rev=707533a13b7d2d2ee6480016134fae0493773d65#707533a13b7d2d2ee6480016134fae0493773d65"
 dependencies = [
  "viper-rt",
 ]
@@ -19,11 +19,11 @@ dependencies = [
 [[package]]
 name = "viper-layout"
 version = "0.2.25"
-source = "git+https://github.com/viper-community/viper?rev=8cfe83472c67231f80a38e94bcbb9b7a6249a27e#8cfe83472c67231f80a38e94bcbb9b7a6249a27e"
+source = "git+https://github.com/viper-community/viper?rev=707533a13b7d2d2ee6480016134fae0493773d65#707533a13b7d2d2ee6480016134fae0493773d65"
 
 [[package]]
 name = "viper-manual-transmission"
-version = "0.4.12"
+version = "0.4.13"
 dependencies = [
  "viper",
  "viper-rt",
@@ -32,7 +32,7 @@ dependencies = [
 [[package]]
 name = "viper-rt"
 version = "0.2.25"
-source = "git+https://github.com/viper-community/viper?rev=8cfe83472c67231f80a38e94bcbb9b7a6249a27e#8cfe83472c67231f80a38e94bcbb9b7a6249a27e"
+source = "git+https://github.com/viper-community/viper?rev=707533a13b7d2d2ee6480016134fae0493773d65#707533a13b7d2d2ee6480016134fae0493773d65"
 dependencies = [
  "libm",
  "viper-layout",

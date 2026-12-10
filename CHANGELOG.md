@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.4.13
+
+- **L3 + R3 opens the menu again next to other mods.** With mods built on an older VIper (for
+  example Aircraft Tools or the PlayStation controller mod before their next update), the chord
+  could do nothing: an older mod that can't see a native DualSense took over the "VIper Mods"
+  list. The newest mod now owns the chord and the list, and older mods' menus still open from it
+  and can be driven with the DualSense.
+- **No more phone or slaps behind a menu.** While any mod menu is open (this one or another mod's),
+  every game control is blocked, not just a list of names: D-pad up no longer opens the phone and
+  Circle / B no longer punches, also when backing out of a menu with it held.
+- Built on VIper 707533a1.
+
 ## v0.4.12
 
 - **The controller menu works with a native DualSense** (also under LARP, with no DS4Windows):
