@@ -1,4 +1,4 @@
-//! Manual Transmission (`viper_manual_transmission` v0.4.1) for GTA VI (VIper).
+//! Manual Transmission (`viper_manual_transmission` v0.4.6) for GTA VI (VIper).
 //!
 //! Hooks directly into GTA VI 1.0.2.1's real drivetrain physics (`CTransmission` + `CEngine`):
 //! - Verified call-site hook on `CTransmission::Update` (`0x0519_8B80` -> `0x0519_98F0`) running
@@ -48,6 +48,8 @@ use viper_rt::layout::{game as g_layout, Command};
 use viper_rt::link::{self, game_addr};
 use viper_rt::sys;
 use viper_rt::ui::{self, Arg as MovieArg};
+
+mod probe;
 
 viper::register!(register);
 
@@ -190,6 +192,20 @@ static HOOK_CLUTCH_PRESS_IGNORED: AtomicBool = AtomicBool::new(false);
 /// v0.4.2: name controller buttons the PlayStation way (DualSense Options / PlayStation prompts
 /// mod is running), refreshed every [`PS_NAMES_CHECK_MS`] on the home thread.
 static PS_NAMES: AtomicBool = AtomicBool::new(false);
+/// v0.4.6 free-rev throttle trace: bumped by the 60 Hz poller each time the throttle goes down
+/// while disengaged (Neutral / clutch in), with the throttle sources packed by [`rev_trace_bits`];
+/// logged on the home thread.
+static HOOK_REV_TRACE_SEQ: AtomicU32 = AtomicU32::new(0);
+static HOOK_REV_TRACE_LOGGED: AtomicU32 = AtomicU32::new(0);
+static HOOK_REV_TRACE_BITS: AtomicU64 = AtomicU64::new(0);
+static HOOK_REV_TRACE_PREV: AtomicBool = AtomicBool::new(false);
+/// Highest free-rev `CEngine::omega` (f32 bits) since the throttle went down; on release the
+/// poller moves it to `HOOK_REV_RELEASE_RPM` and bumps `HOOK_REV_RELEASE_SEQ` (logged as
+/// `free-rev release #N: peak_rpm=...`, so a trace shows whether the engine really revved).
+static HOOK_REV_PEAK_OMEGA_BITS: AtomicU32 = AtomicU32::new(0);
+static HOOK_REV_RELEASE_RPM: AtomicU32 = AtomicU32::new(0);
+static HOOK_REV_RELEASE_SEQ: AtomicU32 = AtomicU32::new(0);
+static HOOK_REV_RELEASE_LOGGED: AtomicU32 = AtomicU32::new(0);
 /// v0.4.2 clutch-press trace: bumped by the 60 Hz poller on every new clutch press, with the
 /// sources and armed signals of that press in [`HOOK_CLUTCH_TRACE_BITS`]; logged on the home thread.
 static HOOK_CLUTCH_TRACE_SEQ: AtomicU32 = AtomicU32::new(0);
@@ -346,12 +362,18 @@ const CTRL_FRONTEND_LB: Control = Control::named("INPUT_FRONTEND_LB");
 const CTRL_FRONTEND_RB: Control = Control::named("INPUT_FRONTEND_RB");
 const CTRL_FRONTEND_LT: Control = Control::named("INPUT_FRONTEND_LT");
 const CTRL_FRONTEND_RT: Control = Control::named("INPUT_FRONTEND_RT");
+/// v0.4.6: R2 in a car also drives these (measured on the game's pad path), and the mod never
+/// disables them, so they keep reading while `INPUT_VEH_ACCELERATE` is disabled.
+const CTRL_VEH_FLY_THROTTLE_UP: Control = Control::named("INPUT_VEH_FLY_THROTTLE_UP");
+const CTRL_CONTEXT_RT: Control = Control::named("INPUT_CONTEXT_RT");
+const CTRL_VEH_CAR_ACCELERATE: Control = Control::named("INPUT_VEH_CAR_ACCELERATE");
 const CTRL_FRONTEND_UP: Control = Control::named("INPUT_FRONTEND_UP");
 const CTRL_FRONTEND_DOWN: Control = Control::named("INPUT_FRONTEND_DOWN");
 const CTRL_FRONTEND_LEFT: Control = Control::named("INPUT_FRONTEND_LEFT");
 const CTRL_FRONTEND_RIGHT: Control = Control::named("INPUT_FRONTEND_RIGHT");
 const CTRL_FRONTEND_CANCEL: Control = Control::named("INPUT_FRONTEND_CANCEL"); // Circle / B
 const CTRL_FRONTEND_X: Control = Control::named("INPUT_FRONTEND_X");           // Square / X
+const CTRL_SCRIPT_LS: Control = Control::named("INPUT_SCRIPT_LS");
 const CTRL_FRONTEND_LS: Control = Control::named("INPUT_FRONTEND_LS");         // L3 / LS
 const CTRL_PHONE: Control = Control::named("INPUT_PHONE");                     // D-Pad Up (gameplay)
 const CTRL_HUD_SPECIAL: Control = Control::named("INPUT_HUD_SPECIAL");         // D-Pad Down (gameplay)
@@ -595,13 +617,25 @@ fn is_dpad_lr_vehicle_control(c: Control) -> bool {
         || h == CTRL_VEH_RADIO_WHEEL.hash()
 }
 
+/// v0.4.6 pure: whether an L3 clutch may disable the horn. Only when the raw pad buttons are
+/// visible: on a native DualSense L3 reaches the mod only as the game's horn action, and a disabled
+/// action reads as up, so 0.4.5 silenced the horn and with it the only L3 signal (L3 never
+/// registered as the clutch). There the horn stays live and sounds while L3 is held as the clutch.
+fn l3_clutch_may_silence_horn(raw_pad: bool) -> bool {
+    raw_pad
+}
+
 /// Context for the 60 Hz conflict suppressor.
 #[derive(Clone, Copy, Default)]
 struct SuppressCtx {
-    /// Driver holds a weapon and `Auto-Clutch While Armed` is on: keep drive-by controls live.
+    /// Clutch input is blocked while armed (see [`armed_clutch_block`]): keep drive-by controls live.
     armed: bool,
     /// D-pad Left or Right is physically held: keep the vehicle menu / radio / lights live.
     dpad_lr_held: bool,
+    /// v0.4.6: the mod sees the pad's raw buttons (XInput, or a mod publishing the DualSense
+    /// buttons). Without them an L3 clutch is read only through the horn action, which must then
+    /// stay enabled (see [`l3_clutch_may_silence_horn`]).
+    raw_pad: bool,
 }
 
 /// Pure filter: whether `c` may be disabled under `ctx`.
@@ -736,7 +770,9 @@ fn suppress_controller_conflicts_raw(
             d(CTRL_VEH_MELEE_HOLD);
         }
         ControllerClutch::L3 => {
-            d(CTRL_VEH_HORN);
+            if l3_clutch_may_silence_horn(ctx.raw_pad) {
+                d(CTRL_VEH_HORN);
+            }
         }
     }
 }
@@ -1062,18 +1098,22 @@ fn poll_controls_from_physics(now_ms: u64, mut mode: u8) -> PhysicsInputSnapshot
             pad_state.buttons,
         );
     let mut aim_until = HOOK_AIM_UNTIL_MS.load(Ordering::Relaxed);
-    let aim_intent = auto_clutch_armed && step_aim_grace(aim_held, now_ms, &mut aim_until);
+    // v0.4.6: aim counts as armed whatever `Auto-Clutch While Armed` says, because R1/L1 as the
+    // clutch are blocked while armed either way (see [`armed_clutch_block`]).
+    let aim_intent = step_aim_grace(aim_held, now_ms, &mut aim_until);
     HOOK_AIM_UNTIL_MS.store(aim_until, Ordering::Relaxed);
     HOOK_AIM_INTENT.store(aim_intent, Ordering::Release);
     let driver_armed = driver_armed || aim_intent;
-    let armed_override = is_armed_auto_clutch_override(auto_clutch_armed, driver_armed);
+    let armed_block = !auto_mode && armed_clutch_block(auto_clutch_armed, cfg_clutch, driver_armed);
     let pad_lt = pad_state.left_trigger as f32 / 255.0;
     let pad_rt = pad_state.right_trigger as f32 / 255.0;
 
-    let rt_ctrl = ctrl_value_raw(CTRL_FRONTEND_RT)
-        .max(ctrl_value_raw(CTRL_VEH_ACCELERATE))
-        .clamp(0.0, 1.0);
-    let throttle_in = resolve_free_rev_throttle(rt_ctrl, kb.is_down(Key::W), pad_rt);
+    let rt_vals = THROTTLE_CONTROLS.map(ctrl_value_raw);
+    let rt_ctrl = game_throttle_value(|c| {
+        THROTTLE_CONTROLS.iter().position(|x| x.hash() == c.hash()).map_or(0.0, |i| rt_vals[i])
+    });
+    let w_down = kb.is_down(Key::W);
+    let throttle_in = resolve_free_rev_throttle(rt_ctrl, w_down, pad_rt);
     let brake_in = ctrl_value_raw(CTRL_VEH_BRAKE)
         .max(ctrl_value_raw(CTRL_FRONTEND_LT))
         .clamp(0.0, 1.0)
@@ -1084,15 +1124,16 @@ fn poll_controls_from_physics(now_ms: u64, mut mode: u8) -> PhysicsInputSnapshot
     HOOK_LAST_BRAKE_IN_BITS.store(brake_in.to_bits(), Ordering::Relaxed);
     HOOK_LAST_HANDBRAKE.store(handbrake, Ordering::Relaxed);
 
-    let preset = effective_controller_preset(cfg_preset, armed_override);
+    let preset = effective_controller_preset(cfg_preset, armed_block);
     let suppress_ctx = SuppressCtx {
-        armed: armed_override,
+        armed: armed_block,
         dpad_lr_held: (pad_state.buttons & (XINPUT_DPAD_LEFT | XINPUT_DPAD_RIGHT)) != 0
             || ctrl_active_raw(CTRL_FRONTEND_LEFT)
             || ctrl_active_raw(CTRL_FRONTEND_RIGHT),
+        raw_pad: pad_state.connected,
     };
     // Effective clutch button for suppression: `Off` while armed (drive-by controls stay live).
-    let clutch_cfg = effective_controller_clutch(cfg_clutch, auto_clutch_armed, driver_armed);
+    let clutch_cfg = effective_controller_clutch(cfg_clutch, armed_block);
 
     // Read NEVER-DISABLED `INPUT_FRONTEND_*` controls so native DualSense works at 60 Hz with 0 ms delay.
     let (game_up, game_down) = match preset {
@@ -1146,13 +1187,10 @@ fn poll_controls_from_physics(now_ms: u64, mut mode: u8) -> PhysicsInputSnapshot
             || bound_clutch_down
             || (configured_mode == ClutchMode::Manual && shift_down));
     let mut press_ignored = HOOK_CLUTCH_PRESS_IGNORED.load(Ordering::Relaxed);
-    let clutch_allowed = step_armed_clutch_gate(
-        armed_override && !auto_mode,
-        raw_any_clutch,
-        &mut press_ignored,
-    );
+    let clutch_allowed = step_armed_clutch_gate(armed_block, raw_any_clutch, &mut press_ignored);
     HOOK_CLUTCH_PRESS_IGNORED.store(press_ignored, Ordering::Release);
     if raw_any_clutch && !HOOK_CLUTCH_TRACE_PREV_DOWN.load(Ordering::Relaxed) {
+        let shift_clutch = configured_mode == ClutchMode::Manual && shift_down;
         let bits = clutch_trace_bits(&[
             (pad_state.buttons & clutch_pad_bit(cfg_clutch)) != 0,
             game_clutch,
@@ -1161,23 +1199,28 @@ fn poll_controls_from_physics(now_ms: u64, mut mode: u8) -> PhysicsInputSnapshot
             aim_held,
             HOOK_DRIVER_ARMED.load(Ordering::Acquire),
             now_ms < HOOK_ARMED_UNTIL_MS.load(Ordering::Acquire),
-            armed_override,
+            aim_intent,
+            driver_armed,
+            clutch_is_weapon_button(cfg_clutch),
+            armed_block,
             clutch_allowed,
             auto_clutch_armed,
-            bound_clutch_down || (configured_mode == ClutchMode::Manual && shift_down),
+            bound_clutch_down || shift_clutch,
+            shift_clutch,
+            bound_clutch_down,
         ]);
         HOOK_CLUTCH_TRACE_BITS.store(bits, Ordering::Release);
         HOOK_CLUTCH_TRACE_SEQ.fetch_add(1, Ordering::AcqRel);
     }
     HOOK_CLUTCH_TRACE_PREV_DOWN.store(raw_any_clutch, Ordering::Relaxed);
-    let ctrl_clutch_down = clutch_allowed && !armed_override && raw_ctrl_clutch_down;
+    let ctrl_clutch_down = clutch_allowed && !armed_block && raw_ctrl_clutch_down;
     HOOK_CTRL_CLUTCH_HELD.store(ctrl_clutch_down, Ordering::Release);
 
     let clutch_held_now = !auto_mode
         && clutch_allowed
         && is_clutch_engaged_state_with_override(
             clutch_mode,
-            armed_override,
+            armed_block,
             now_ms,
             clutch_latch_until,
             shift_down,
@@ -1302,6 +1345,31 @@ fn poll_controls_from_physics(now_ms: u64, mut mode: u8) -> PhysicsInputSnapshot
         // remains enabled for smooth DualSense free-revving!
         disable_control_raw(CTRL_VEH_ACCELERATE);
     }
+
+    // v0.4.6 trace: one line per throttle press while disengaged, naming the source that read it.
+    let revving = !auto_mode && mode == HOOK_MODE_DISENGAGED && throttle_in > 0.05;
+    let was_revving = HOOK_REV_TRACE_PREV.load(Ordering::Relaxed);
+    if !revving && was_revving {
+        let peak = f32::from_bits(HOOK_REV_PEAK_OMEGA_BITS.swap(0, Ordering::Relaxed));
+        let rpm = if peak.is_finite() { (peak * RAD_S_TO_RPM).clamp(0.0, 20_000.0) as u32 } else { 0 };
+        HOOK_REV_RELEASE_RPM.store(rpm, Ordering::Release);
+        HOOK_REV_RELEASE_SEQ.fetch_add(1, Ordering::AcqRel);
+    }
+    if revving && !was_revving {
+        HOOK_REV_PEAK_OMEGA_BITS.store(0, Ordering::Relaxed);
+        let bits = rev_trace_bits(
+            rt_vals,
+            pad_rt,
+            w_down,
+            throttle_in,
+            HOOK_LOGICAL_GEAR.load(Ordering::Relaxed),
+            clutch_held_now,
+            HOOK_FREE_REV_ACTIVE.load(Ordering::Relaxed),
+        );
+        HOOK_REV_TRACE_BITS.store(bits, Ordering::Release);
+        HOOK_REV_TRACE_SEQ.fetch_add(1, Ordering::AcqRel);
+    }
+    HOOK_REV_TRACE_PREV.store(revving, Ordering::Relaxed);
 
     PhysicsInputSnapshot {
         mode,
@@ -1819,6 +1887,10 @@ extern "C" fn hooked_transmission_update(
                         );
                         HOOK_FREE_REV_BOUNCE_MS.store(bounce_ms, Ordering::Relaxed);
                         HOOK_FREE_REV_OMEGA_BITS.store(w.to_bits(), Ordering::Relaxed);
+                        // Positive finite f32 bits order like the values.
+                        if w.is_finite() && w > 0.0 {
+                            HOOK_REV_PEAK_OMEGA_BITS.fetch_max(w.to_bits(), Ordering::Relaxed);
+                        }
                         w
                     } else {
                         stored
@@ -3704,10 +3776,10 @@ fn try_shift(g: &Game<'_>, state: &Rc<RefCell<State>>, delta: i8) {
     // manual clutch inputs so drive-by shooting never disengages the drivetrain or grinds gears.
     // v0.4.1: effective armed state (weapon seen within `ARMED_GRACE_MS`, or drive-by aim held).
     let driver_armed = note_driver_armed(now, game_says_armed(g, &me));
-    let armed_override = is_armed_auto_clutch_override(st.auto_clutch_armed, driver_armed);
+    let armed_block = armed_clutch_block(st.auto_clutch_armed, st.ctrl_clutch, driver_armed);
     let eff_clutch_mode = effective_clutch_mode(st.clutch_mode, st.auto_clutch_armed, driver_armed);
     let pad_state = pad::read_game_pad(now);
-    let clutch_held = if armed_override || HOOK_CLUTCH_PRESS_IGNORED.load(Ordering::Acquire) {
+    let clutch_held = if armed_block || HOOK_CLUTCH_PRESS_IGNORED.load(Ordering::Acquire) {
         false
     } else {
         st.is_clutch_held(g, now, pad_state.buttons)
@@ -3786,7 +3858,7 @@ fn engage_clutch_latch(state: &Rc<RefCell<State>>) {
     let now = sys::now_ms();
     let mut st = state.borrow_mut();
     if st.enabled
-        && !is_armed_auto_clutch_override(st.auto_clutch_armed, driver_armed_now(now))
+        && !armed_clutch_block(st.auto_clutch_armed, st.ctrl_clutch, driver_armed_now(now))
         && !HOOK_CLUTCH_PRESS_IGNORED.load(Ordering::Acquire)
     {
         st.clutch_latch_until = now.saturating_add(CLUTCH_LATCH_MS);
@@ -3916,6 +3988,20 @@ fn step_armed_clutch_gate(armed_override: bool, raw_clutch_down: bool, ignored: 
     !*ignored
 }
 
+/// v0.4.6 pure: whether the clutch button is a drive-by weapon button (R1 fires, L1 aims).
+fn clutch_is_weapon_button(clutch: ControllerClutch) -> bool {
+    matches!(clutch, ControllerClutch::RbR1 | ControllerClutch::LbL1)
+}
+
+/// v0.4.6 pure: whether clutch presses are blocked right now because the driver is armed
+/// (`driver_armed`: weapon in hand, the 1.5 s weapon grace, or L1 aim and its 0.3 s grace).
+/// `Auto-Clutch While Armed` blocks every clutch input; with it off, an R1/L1 clutch button is
+/// still blocked, since while armed it is the fire/aim button and never the clutch. Before 0.4.6
+/// the setting alone decided, so with it off a drive-by shot on R1 opened the clutch.
+fn armed_clutch_block(auto_clutch_armed: bool, clutch: ControllerClutch, driver_armed: bool) -> bool {
+    driver_armed && (auto_clutch_armed || clutch_is_weapon_button(clutch))
+}
+
 /// v0.4.1: whether held drive-by aim (`INPUT_VEH_AIM`, LB/L1 or right mouse) may count as armed.
 /// Not when LB/L1 is itself the clutch or the shift-down button (aim and clutch would be one press).
 fn aim_counts_as_armed(preset: ControllerPreset, clutch: ControllerClutch) -> bool {
@@ -3953,7 +4039,7 @@ fn game_says_armed(g: &Game<'_>, me: &viper::Player<'_>) -> bool {
 fn clutch_game_controls(clutch: ControllerClutch) -> &'static [Control] {
     const LB: [Control; 4] = [CTRL_FRONTEND_LB, CTRL_VEH_AIM, CTRL_VEH_PASSENGER_AIM, CTRL_OPEN_TRUNK_MENU];
     const RB: [Control; 2] = [CTRL_FRONTEND_RB, CTRL_VEH_ATTACK];
-    const L3: [Control; 2] = [CTRL_FRONTEND_LS, CTRL_VEH_HORN];
+    const L3: [Control; 3] = [CTRL_FRONTEND_LS, CTRL_SCRIPT_LS, CTRL_VEH_HORN];
     match clutch {
         ControllerClutch::Off => &[],
         ControllerClutch::LbL1 => &LB,
@@ -3978,10 +4064,61 @@ fn clutch_pad_bit(clutch: ControllerClutch) -> u16 {
 }
 
 /// Names of the clutch-press trace bits, in [`clutch_trace_bits`] order.
-const CLUTCH_TRACE_NAMES: [&str; 11] = [
-    "pad", "game", "handbrake", "veh_attack", "aim", "game_armed", "armed_grace", "armed",
-    "allowed", "auto_clutch_armed", "key",
+/// v0.4.6: `aim_grace` = L1 aim held or let go < 0.3 s ago; `armed` = the combined armed state
+/// (`game_armed` or `armed_grace` or `aim_grace`); `weapon_btn` = the clutch button is R1/L1;
+/// `blocked` = the press is ignored because armed; `key` = `shift` or `bound` (keyboard).
+const CLUTCH_TRACE_NAMES: [&str; 16] = [
+    "pad", "game", "handbrake", "veh_attack", "aim", "game_armed", "armed_grace", "aim_grace",
+    "armed", "weapon_btn", "blocked", "allowed", "auto_clutch_armed", "key", "shift", "bound",
 ];
+
+/// v0.4.6 pure: packs the free-rev throttle trace: one byte each (percent) for the
+/// [`THROTTLE_CONTROLS`] values, the XInput trigger and the combined throttle, then W, the gear
+/// (+1, so R = 0) and the clutch / free-rev flags.
+fn rev_trace_bits(
+    vals: [f32; 5],
+    pad_rt: f32,
+    w_down: bool,
+    throttle_in: f32,
+    gear: i32,
+    clutch: bool,
+    free_rev: bool,
+) -> u64 {
+    let pct = |v: f32| (v.clamp(0.0, 1.0) * 100.0 + 0.5) as u64;
+    let mut b = 0u64;
+    // `VEH_CAR_ACCELERATE` (index 4) shares the byte with the first four's maximum: the line has
+    // room for four sources, and it reads the same R2 as `fly_up` / `context_rt`.
+    for (i, v) in vals.iter().take(4).enumerate() {
+        let v = if i == 2 { v.max(vals[4]) } else { *v };
+        b |= pct(v) << (8 * i);
+    }
+    b |= pct(pad_rt) << 32;
+    b |= pct(throttle_in) << 40;
+    b |= ((gear + 1).clamp(0, 15) as u64) << 48;
+    b |= (w_down as u64) << 52;
+    b |= (clutch as u64) << 53;
+    b |= (free_rev as u64) << 54;
+    b
+}
+
+/// v0.4.6 pure: `"throttle=0.80 frontend_rt=0.00 accel=0.00 fly_up=0.80 ..."` for the log.
+fn rev_trace_line(b: u64) -> String {
+    let f = |shift: u32| ((b >> shift) & 0xff) as f32 / 100.0;
+    let gear = ((b >> 48) & 0xf) as i32 - 1;
+    format!(
+        "throttle={:.2} frontend_rt={:.2} accel={:.2} fly_up/car_accel={:.2} context_rt={:.2} pad_rt={:.2} w={} gear={} clutch={} free_rev={}",
+        f(40),
+        f(0),
+        f(8),
+        f(16),
+        f(24),
+        f(32),
+        (b >> 52) & 1,
+        gear,
+        (b >> 53) & 1,
+        (b >> 54) & 1
+    )
+}
 
 /// v0.4.2 pure: packs the trace flags (bit `i` = `flags[i]`).
 fn clutch_trace_bits(flags: &[bool]) -> u32 {
@@ -4017,12 +4154,8 @@ fn effective_clutch_mode(
 
 /// Resolves the active [`ControllerClutch`] button, returning `Off` while armed when enabled so
 /// RB/R1 (shoot) and LB/L1 (aim) are neither treated as clutch nor suppressed during drive-bys.
-fn effective_controller_clutch(
-    configured: ControllerClutch,
-    auto_clutch_armed: bool,
-    driver_armed: bool,
-) -> ControllerClutch {
-    if is_armed_auto_clutch_override(auto_clutch_armed, driver_armed) {
+fn effective_controller_clutch(configured: ControllerClutch, armed_block: bool) -> ControllerClutch {
+    if armed_block {
         ControllerClutch::Off
     } else {
         configured
@@ -4193,6 +4326,27 @@ fn resolve_controller_clutch_input(
         ControllerClutch::RbR1 => (xinput_buttons & XINPUT_RB) != 0 || game_down,
         ControllerClutch::L3 => (xinput_buttons & XINPUT_LEFT_THUMB) != 0 || game_down,
     }
+}
+
+/// Every game action R2 / RT drives in a car, for the free-rev throttle.
+const THROTTLE_CONTROLS: [Control; 5] = [
+    CTRL_FRONTEND_RT,
+    CTRL_VEH_ACCELERATE,
+    CTRL_VEH_FLY_THROTTLE_UP,
+    CTRL_CONTEXT_RT,
+    CTRL_VEH_CAR_ACCELERATE,
+];
+
+/// v0.4.6 pure: the throttle the game reports, as the highest value of [`THROTTLE_CONTROLS`].
+/// While the mod disables `INPUT_VEH_ACCELERATE` (Neutral / clutch in, so the car never creeps)
+/// that action reads 0; before 0.4.6 a native DualSense (no XInput trigger) then had no throttle
+/// at all, so the engine did not free-rev.
+fn game_throttle_value(read: impl Fn(Control) -> f32) -> f32 {
+    THROTTLE_CONTROLS
+        .iter()
+        .map(|&c| read(c))
+        .fold(0.0f32, f32::max)
+        .clamp(0.0, 1.0)
 }
 
 /// Combines GTA VI's `INPUT_VEH_ACCELERATE` value (read before disabling) with direct hardware
@@ -4950,7 +5104,22 @@ fn controller_upkeep(g: &Game<'_>, now: u64) {
     let seq = HOOK_CLUTCH_TRACE_SEQ.load(Ordering::Acquire);
     if seq != HOOK_CLUTCH_TRACE_LOGGED.swap(seq, Ordering::AcqRel) {
         let bits = HOOK_CLUTCH_TRACE_BITS.load(Ordering::Acquire);
-        viper::log!("manual-transmission: clutch press #{seq}: {}", clutch_trace_line(bits));
+        let src = keys::last_key_source().map(|s| s.name()).unwrap_or("none");
+        viper::log!("manual-transmission: clutch press #{seq}: {} key_src={src}", clutch_trace_line(bits));
+    }
+    let rev_seq = HOOK_REV_TRACE_SEQ.load(Ordering::Acquire);
+    if rev_seq != HOOK_REV_TRACE_LOGGED.swap(rev_seq, Ordering::AcqRel) {
+        viper::log!(
+            "manual-transmission: free-rev throttle #{rev_seq}: {}",
+            rev_trace_line(HOOK_REV_TRACE_BITS.load(Ordering::Acquire))
+        );
+    }
+    let rel_seq = HOOK_REV_RELEASE_SEQ.load(Ordering::Acquire);
+    if rel_seq != HOOK_REV_RELEASE_LOGGED.swap(rel_seq, Ordering::AcqRel) {
+        viper::log!(
+            "manual-transmission: free-rev release #{rel_seq}: peak_rpm={}",
+            HOOK_REV_RELEASE_RPM.load(Ordering::Acquire)
+        );
     }
     let checked = PS_NAMES_CHECKED_MS.load(Ordering::Relaxed);
     if checked == 0 || now.saturating_sub(checked) >= PS_NAMES_CHECK_MS {
@@ -5025,8 +5194,10 @@ fn simulation_tick(g: &Game<'_>, state: &Rc<RefCell<State>>) -> Result<Flow> {
     // v0.4.1: effective armed state (weapon seen within `ARMED_GRACE_MS`, or drive-by aim held).
     let driver_armed = note_driver_armed(now, game_says_armed(g, &me));
     HOOK_AUTO_CLUTCH_ARMED.store(st.auto_clutch_armed, Ordering::Relaxed);
-    let armed_override = is_armed_auto_clutch_override(st.auto_clutch_armed, driver_armed);
     let auto_mode = st.is_auto();
+    // v0.4.6: clutch input blocked while armed (all of it with `Auto-Clutch While Armed`, else
+    // only an R1/L1 clutch button, which is the drive-by fire/aim button while armed).
+    let armed_block = !auto_mode && armed_clutch_block(st.auto_clutch_armed, st.ctrl_clutch, driver_armed);
     HOOK_AUTO_MODE.store(auto_mode, Ordering::Relaxed);
     // Automatic mode has no clutch pedal: behave as Auto Clutch (no stalls, no clutch input).
     let eff_clutch_mode = if auto_mode {
@@ -5037,9 +5208,9 @@ fn simulation_tick(g: &Game<'_>, state: &Rc<RefCell<State>>) -> Result<Flow> {
     let eff_ctrl_clutch = if auto_mode {
         ControllerClutch::Off
     } else {
-        effective_controller_clutch(st.ctrl_clutch, st.auto_clutch_armed, driver_armed)
+        effective_controller_clutch(st.ctrl_clutch, armed_block)
     };
-    if armed_override {
+    if armed_block {
         st.clutch_latch_until = 0;
         HOOK_CLUTCH_LATCH_UNTIL_MS.store(0, Ordering::Relaxed);
     }
@@ -5200,7 +5371,7 @@ fn simulation_tick(g: &Game<'_>, state: &Rc<RefCell<State>>) -> Result<Flow> {
     } else {
         0
     };
-    let eff_ctrl_preset = effective_controller_preset(st.ctrl_preset, armed_override);
+    let eff_ctrl_preset = effective_controller_preset(st.ctrl_preset, armed_block);
     let (ctrl_up_edge, ctrl_down_edge) = if physics_ctrl_active {
         (false, false)
     } else {
@@ -5244,13 +5415,14 @@ fn simulation_tick(g: &Game<'_>, state: &Rc<RefCell<State>>) -> Result<Flow> {
             last_shift_ms,
         );
         let ctx = SuppressCtx {
-            armed: armed_override,
+            armed: armed_block,
             dpad_lr_held: (pad_state.buttons & (XINPUT_DPAD_LEFT | XINPUT_DPAD_RIGHT)) != 0,
+            raw_pad: pad_state.connected,
         };
         suppress_controller_conflicts_raw(eff_ctrl_preset, suppress_up, suppress_down, eff_ctrl_clutch, ctx);
         (up_e, down_e)
     };
-    let clutch_held = if armed_override
+    let clutch_held = if armed_block
         || auto_mode
         || HOOK_CLUTCH_PRESS_IGNORED.load(Ordering::Acquire)
     {
@@ -5300,22 +5472,22 @@ fn simulation_tick(g: &Game<'_>, state: &Rc<RefCell<State>>) -> Result<Flow> {
     let suppress_kb_down = kb_down_has_conflict
         && should_suppress_hold_conflict(kb_down_any_down, st.kb_down_down_since, now);
     if suppress_kb_up || suppress_kb_down {
-        disable_in_car_melee(g, armed_override);
+        disable_in_car_melee(g, armed_block);
     }
     if suppress_kb_up {
         for &k in &st.shift_up_keys {
-            disable_key_specific_conflicts(g, k, armed_override);
+            disable_key_specific_conflicts(g, k, armed_block);
         }
         if let Some((u, _)) = preset_pair {
-            disable_key_specific_conflicts(g, u, armed_override);
+            disable_key_specific_conflicts(g, u, armed_block);
         }
     }
     if suppress_kb_down {
         for &k in &st.shift_down_keys {
-            disable_key_specific_conflicts(g, k, armed_override);
+            disable_key_specific_conflicts(g, k, armed_block);
         }
         if let Some((_, d)) = preset_pair {
-            disable_key_specific_conflicts(g, d, armed_override);
+            disable_key_specific_conflicts(g, d, armed_block);
         }
     }
 
@@ -5419,10 +5591,8 @@ fn simulation_tick(g: &Game<'_>, state: &Rc<RefCell<State>>) -> Result<Flow> {
     // Include `INPUT_FRONTEND_RT` / `INPUT_FRONTEND_LT` (never disabled because all disables use
     // `also_related = false`) alongside `W` and hardware `RT`/`LT` so DualSense free-revving &
     // stall restart work smoothly even while `INPUT_VEH_ACCELERATE` is continuously disabled!
-    let ctrl_throttle_in = controls::value(g, CTRL_FRONTEND_RT)
-        .max(controls::value(g, CTRL_VEH_ACCELERATE))
-        .max(controls::raw_value(g, CTRL_VEH_ACCELERATE))
-        .clamp(0.0, 1.0);
+    let ctrl_throttle_in =
+        game_throttle_value(|c| controls::value(g, c).max(controls::raw_value(g, c)));
     let throttle_in = resolve_free_rev_throttle(
         ctrl_throttle_in,
         kb.is_down(Key::W),
@@ -5992,9 +6162,9 @@ impl MtMenu {
                 .description("Auto Clutch shifts seamlessly; Manual Clutch requires Left Shift or Clutch action"),
             Row::toggle("Auto-Clutch While Armed", st.auto_clutch_armed)
                 .description(if ps {
-                    "While holding or aiming a weapon (L1): Auto Clutch, clutch input ignored, drive-by aim/fire/reload never blocked (the L1/R1 shift preset pauses while armed)"
+                    "While holding or aiming a weapon (L1): Auto Clutch, clutch input ignored, drive-by aim/fire/reload never blocked (the L1/R1 shift preset pauses while armed). Off: R1/L1 still never work as the clutch while armed"
                 } else {
-                    "While holding or aiming a weapon (LB): Auto Clutch, clutch input ignored, drive-by aim/fire/reload never blocked (the LB/RB shift preset pauses while armed)"
+                    "While holding or aiming a weapon (LB): Auto Clutch, clutch input ignored, drive-by aim/fire/reload never blocked (the LB/RB shift preset pauses while armed). Off: RB/LB still never work as the clutch while armed"
                 }),
             Row::toggle("Show Gear & RPM HUD", st.show_hud)
                 .description("Bottom-right Scaleform gear, live CEngine tachometer, and speed overlay"),
@@ -6218,6 +6388,8 @@ fn register(m: &mut Mod) {
         .description("Manual Transmission: real GTA VI gearbox & clutch hook (R/N/1-8), genuine downshift RPM blips, free-revving Neutral, Auto/Manual clutch, and live CEngine Scaleform HUD");
 
     let state = Rc::new(RefCell::new(State::new()));
+    // Test hook, off by default: logs which game controls read as held (see `probe.rs`).
+    let probe_on = m.setting_bool("probe_controls").unwrap_or(false);
 
     // Standardized Mod Menu (auto-assigned free F5–F12 key in VIper Key Bindings).
     m.mod_menu(MtMenu {
@@ -6292,6 +6464,13 @@ fn register(m: &mut Mod) {
                 st.load_keybindings();
             }
             sync_tick_task(g, &s);
+            if probe_on {
+                let mut p = probe::Probe::new();
+                g.every(16, move |g| {
+                    p.tick(g);
+                    Ok(Flow::Continue)
+                });
+            }
             viper::log!(
                 "manual-transmission v{}: gearbox hooked={}, ctrl_hook={} (trans_ok={}, eng_ok={}, ctrl_ok={}, lg_ok={})",
                 MOD_VERSION,
@@ -6488,6 +6667,9 @@ mod tests {
         assert!(has(ControllerClutch::LbL1, CTRL_OPEN_TRUNK_MENU));
         assert!(has(ControllerClutch::L3, CTRL_VEH_HORN));
         assert!(clutch_game_controls(ControllerClutch::Off).is_empty());
+        // v0.4.6: without raw pad buttons the L3 clutch must not silence its only source.
+        assert!(!l3_clutch_may_silence_horn(false));
+        assert!(l3_clutch_may_silence_horn(true));
     }
 
     #[test]
@@ -6496,7 +6678,7 @@ mod tests {
         assert_eq!(bits, 0b101);
         let line = clutch_trace_line(bits);
         assert!(line.starts_with("pad=1 game=0 handbrake=1 veh_attack=0"));
-        assert!(line.ends_with("key=0"));
+        assert!(line.ends_with("key=0 shift=0 bound=0"));
         assert_eq!(line.split(' ').count(), CLUTCH_TRACE_NAMES.len());
     }
 
@@ -6555,14 +6737,14 @@ mod tests {
 
     #[test]
     fn armed_keeps_drive_by_controls_and_dpad_keeps_vehicle_menu() {
-        let armed = SuppressCtx { armed: true, dpad_lr_held: false };
+        let armed = SuppressCtx { armed: true, dpad_lr_held: false, raw_pad: false };
         assert!(!may_suppress(armed, CTRL_VEH_ATTACK));
         assert!(!may_suppress(armed, CTRL_VEH_AIM));
         assert!(!may_suppress(armed, CTRL_VEH_PASSENGER_ATTACK));
         assert!(may_suppress(armed, CTRL_VEH_CIN_CAM));
         let unarmed = SuppressCtx::default();
         assert!(may_suppress(unarmed, CTRL_VEH_ATTACK));
-        let dpad = SuppressCtx { armed: false, dpad_lr_held: true };
+        let dpad = SuppressCtx { armed: false, dpad_lr_held: true, raw_pad: false };
         assert!(!may_suppress(dpad, CTRL_VEH_NEXT_RADIO));
         assert!(!may_suppress(dpad, CTRL_VEH_HEADLIGHT));
         assert!(may_suppress(dpad, CTRL_VEH_DUCK));
@@ -7749,11 +7931,11 @@ mod tests {
         assert!(is_armed_auto_clutch_override(true, true));
         assert_eq!(effective_clutch_mode(ClutchMode::Manual, true, true), ClutchMode::Auto);
         assert_eq!(
-            effective_controller_clutch(ControllerClutch::RbR1, true, true),
+            effective_controller_clutch(ControllerClutch::RbR1, armed_clutch_block(true, ControllerClutch::RbR1, true)),
             ControllerClutch::Off
         );
         assert_eq!(
-            effective_controller_clutch(ControllerClutch::LbL1, true, true),
+            effective_controller_clutch(ControllerClutch::LbL1, armed_clutch_block(true, ControllerClutch::LbL1, true)),
             ControllerClutch::Off
         );
         assert!(!is_clutch_engaged_state_with_override(
@@ -7771,7 +7953,7 @@ mod tests {
         assert!(!is_armed_auto_clutch_override(true, false));
         assert_eq!(effective_clutch_mode(ClutchMode::Manual, true, false), ClutchMode::Manual);
         assert_eq!(
-            effective_controller_clutch(ControllerClutch::RbR1, true, false),
+            effective_controller_clutch(ControllerClutch::RbR1, armed_clutch_block(true, ControllerClutch::RbR1, false)),
             ControllerClutch::RbR1
         );
         assert!(is_clutch_engaged_state_with_override(
@@ -7793,22 +7975,103 @@ mod tests {
             false,
         ));
 
-        // Armed + Auto-Clutch While Armed OFF (user opted out):
-        // - Manual Clutch and RB/R1 clutch stay active even while armed.
+        // Armed + Auto-Clutch While Armed OFF (user opted out), v0.4.6:
+        // - Manual Clutch stays Manual, and Shift / an L3 clutch keep working while armed.
+        // - An R1/L1 clutch button is still blocked: while armed it is fire/aim, never the clutch.
         assert!(!is_armed_auto_clutch_override(false, true));
         assert_eq!(effective_clutch_mode(ClutchMode::Manual, false, true), ClutchMode::Manual);
+        assert!(armed_clutch_block(false, ControllerClutch::RbR1, true));
         assert_eq!(
-            effective_controller_clutch(ControllerClutch::RbR1, false, true),
-            ControllerClutch::RbR1
+            effective_controller_clutch(ControllerClutch::RbR1, armed_clutch_block(false, ControllerClutch::RbR1, true)),
+            ControllerClutch::Off
+        );
+        assert!(!armed_clutch_block(false, ControllerClutch::L3, true));
+        assert_eq!(
+            effective_controller_clutch(ControllerClutch::L3, armed_clutch_block(false, ControllerClutch::L3, true)),
+            ControllerClutch::L3
         );
         assert!(is_clutch_engaged_state_with_override(
             ClutchMode::Manual,
-            false,
+            armed_clutch_block(false, ControllerClutch::L3, true),
             1000,
             0,
+            true, // Shift held as clutch
             false,
             false,
-            true,
         ));
+    }
+
+    /// v0.4.6: the armed combination from bobinson's 0.4.5 log. Press #14 had `game_armed=1
+    /// armed_grace=1` with `Auto-Clutch While Armed` off and R1 as the clutch, yet `armed=0
+    /// allowed=1`: the setting alone decided, so the drive-by shot opened the clutch.
+    #[test]
+    fn armed_inputs_combine_and_block_a_weapon_button_clutch() {
+        // Every armed input alone makes the driver armed.
+        let now = 10_000;
+        assert!(armed_signal(true, now, 0, false)); // weapon in hand / IS_PED_ARMED / aim camera
+        assert!(armed_signal(false, now, now + 1, false)); // 1.5 s weapon grace
+        assert!(armed_signal(false, now, 0, true)); // L1 aim held or within 0.3 s of release
+        assert!(!armed_signal(false, now, now, false)); // grace ran out, nothing held
+        // L1 aim grace: held, then let go; armed for AIM_GRACE_MS more.
+        let mut until = 0;
+        assert!(step_aim_grace(true, now, &mut until));
+        assert!(step_aim_grace(false, now + AIM_GRACE_MS - 1, &mut until));
+        assert!(!step_aim_grace(false, now + AIM_GRACE_MS, &mut until));
+
+        // Press #14: game_armed=1, armed_grace=1, setting off, R1 clutch -> blocked.
+        let armed = armed_signal(true, now, now + ARMED_GRACE_MS, false);
+        assert!(armed);
+        for setting in [false, true] {
+            assert!(armed_clutch_block(setting, ControllerClutch::RbR1, armed));
+            assert!(armed_clutch_block(setting, ControllerClutch::LbL1, armed));
+            assert!(!armed_clutch_block(setting, ControllerClutch::RbR1, false));
+        }
+        // L3 / no pad clutch: blocked only with the setting on.
+        assert!(!armed_clutch_block(false, ControllerClutch::L3, armed));
+        assert!(!armed_clutch_block(false, ControllerClutch::Off, armed));
+        assert!(armed_clutch_block(true, ControllerClutch::L3, armed));
+
+        // The press gate: an R1 press that starts armed (any source: pad, game action or a key)
+        // stays ignored until released, even when the armed state ends mid-press.
+        let mut ignored = false;
+        assert!(!step_armed_clutch_gate(armed_clutch_block(false, ControllerClutch::RbR1, true), true, &mut ignored));
+        assert!(!step_armed_clutch_gate(armed_clutch_block(false, ControllerClutch::RbR1, false), true, &mut ignored));
+        assert!(step_armed_clutch_gate(false, false, &mut ignored));
+        assert!(step_armed_clutch_gate(armed_clutch_block(false, ControllerClutch::RbR1, false), true, &mut ignored));
+        // A press that started unarmed is cut the moment the driver becomes armed (a shot).
+        let mut ignored = false;
+        assert!(step_armed_clutch_gate(false, true, &mut ignored));
+        assert!(!step_armed_clutch_gate(true, true, &mut ignored));
+    }
+
+    #[test]
+    fn v046_rev_trace_line_round_trips() {
+        let b = rev_trace_bits([0.0, 0.0, 0.8, 1.0, 0.0], 0.0, false, 1.0, 0, true, true);
+        assert_eq!(
+            rev_trace_line(b),
+            "throttle=1.00 frontend_rt=0.00 accel=0.00 fly_up/car_accel=0.80 context_rt=1.00 pad_rt=0.00 w=0 gear=0 clutch=1 free_rev=1"
+        );
+        assert!(rev_trace_line(rev_trace_bits([0.0; 5], 0.0, true, 1.0, -1, false, true)).contains("w=1 gear=-1"));
+    }
+
+    /// v0.4.6: in a car a native DualSense's R2 drives `INPUT_VEH_ACCELERATE` and also
+    /// `INPUT_VEH_FLY_THROTTLE_UP` / `INPUT_CONTEXT_RT`, which the mod never disables, so the
+    /// free-rev throttle still reads while accelerate is disabled in Neutral / clutch-in.
+    #[test]
+    fn throttle_reads_r2_while_accelerate_is_disabled() {
+        let disabled_accel = |c: Control| -> f32 {
+            if c.hash() == CTRL_VEH_ACCELERATE.hash() || c.hash() == CTRL_FRONTEND_RT.hash() {
+                0.0
+            } else if c.hash() == CTRL_VEH_FLY_THROTTLE_UP.hash() {
+                0.7
+            } else {
+                0.0
+            }
+        };
+        assert!((game_throttle_value(disabled_accel) - 0.7).abs() < 1e-6);
+        let ctx_only = |c: Control| if c.hash() == CTRL_CONTEXT_RT.hash() { 0.4 } else { 0.0 };
+        assert!((game_throttle_value(ctx_only) - 0.4).abs() < 1e-6);
+        assert_eq!(game_throttle_value(|_| 0.0), 0.0);
+        assert_eq!(game_throttle_value(|_| 3.0), 1.0);
     }
 }

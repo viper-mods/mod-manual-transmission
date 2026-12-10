@@ -1,5 +1,27 @@
 # Changelog
 
+## v0.4.6
+
+- **Fix: R1 (or L1) as the clutch never opens the clutch while armed.** With Auto-Clutch While
+  Armed off, the armed state was ignored completely, so a drive-by shot on R1 opened the clutch.
+  R1 fires and L1 aims while you hold a weapon, so with either as the clutch button every clutch
+  press that starts while armed (weapon in hand, 1.5 s after it, or L1 aim and 0.3 s after
+  letting go) is now ignored until released, whatever the setting. With the setting off, Shift,
+  your clutch key and an L3 clutch still work while armed.
+- **Fix: the engine free-revs in Neutral and with the clutch in on a native DualSense.** The mod
+  turns the game's accelerate action off there (so the car does not creep) and read the throttle
+  only from that action, so it saw none. It now also reads R2 from the other game actions R2
+  drives in a car, which the mod leaves alone. The car still does not creep.
+- **Fix: L3 as the clutch on a native DualSense.** L3 reaches the mod only as the horn action, and
+  the mod turned the horn off while L3 was the clutch, which also hid every L3 press. The horn now
+  stays on in that case, so L3 works as the clutch but also sounds the horn (and fires nitrous)
+  while held. With an Xbox pad, or a mod that passes the DualSense buttons to VIper, the horn is
+  still muted while L3 is the clutch.
+- Log: each clutch press line now shows the combined armed state and what blocked the press
+  (`armed=`, `aim_grace=`, `weapon_btn=`, `blocked=`), which key triggered a keyboard press
+  (`shift=`, `bound=`, `key_src=`), and each throttle press in Neutral / clutch-in adds a
+  `free-rev throttle` line with every throttle source and a `free-rev release` line with the peak RPM.
+
 ## v0.4.5
 
 - **Fix: R1 (RB) as the controller clutch now works on a native DualSense.** In a car the game
