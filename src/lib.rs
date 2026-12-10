@@ -16,7 +16,7 @@
 //! - `Auto Clutch` (default) & `Manual Clutch` (with optional engine stall + quick restart)
 //! - Rebindable `shift_up` (`PageUp`), `shift_down` (`PageDown`), `clutch`, and `neutral` actions
 //! - Optional controller shift & clutch presets (`Circle/B · Square/X`, `LB / RB`, `D-Pad Up / Down`,
-//!   plus hold-to-clutch on `LB/L1`, `RB/R1`, or `L3`) and in-game keyboard presets
+//!   plus hold-to-clutch on `LB/L1` or `RB/R1`) and in-game keyboard presets
 //! - Crisp bottom-right Scaleform Gear & RPM HUD overlay (`tachometer.gfx`)
 //! - Clean restore of gear clamps on vehicle exit/disable and call-site unpatch on hot-reload unload
 
@@ -373,8 +373,6 @@ const CTRL_FRONTEND_LEFT: Control = Control::named("INPUT_FRONTEND_LEFT");
 const CTRL_FRONTEND_RIGHT: Control = Control::named("INPUT_FRONTEND_RIGHT");
 const CTRL_FRONTEND_CANCEL: Control = Control::named("INPUT_FRONTEND_CANCEL"); // Circle / B
 const CTRL_FRONTEND_X: Control = Control::named("INPUT_FRONTEND_X");           // Square / X
-const CTRL_SCRIPT_LS: Control = Control::named("INPUT_SCRIPT_LS");
-const CTRL_FRONTEND_LS: Control = Control::named("INPUT_FRONTEND_LS");         // L3 / LS
 const CTRL_PHONE: Control = Control::named("INPUT_PHONE");                     // D-Pad Up (gameplay)
 const CTRL_HUD_SPECIAL: Control = Control::named("INPUT_HUD_SPECIAL");         // D-Pad Down (gameplay)
 
@@ -383,7 +381,6 @@ const XINPUT_DPAD_UP: u16 = 0x0001;
 const XINPUT_DPAD_DOWN: u16 = 0x0002;
 const XINPUT_DPAD_LEFT: u16 = 0x0004;
 const XINPUT_DPAD_RIGHT: u16 = 0x0008;
-const XINPUT_LEFT_THUMB: u16 = 0x0040;
 const XINPUT_LB: u16 = 0x0100;
 const XINPUT_RB: u16 = 0x0200;
 const XINPUT_B: u16 = 0x2000;
@@ -617,14 +614,6 @@ fn is_dpad_lr_vehicle_control(c: Control) -> bool {
         || h == CTRL_VEH_RADIO_WHEEL.hash()
 }
 
-/// v0.4.6 pure: whether an L3 clutch may disable the horn. Only when the raw pad buttons are
-/// visible: on a native DualSense L3 reaches the mod only as the game's horn action, and a disabled
-/// action reads as up, so 0.4.5 silenced the horn and with it the only L3 signal (L3 never
-/// registered as the clutch). There the horn stays live and sounds while L3 is held as the clutch.
-fn l3_clutch_may_silence_horn(raw_pad: bool) -> bool {
-    raw_pad
-}
-
 /// Context for the 60 Hz conflict suppressor.
 #[derive(Clone, Copy, Default)]
 struct SuppressCtx {
@@ -632,10 +621,6 @@ struct SuppressCtx {
     armed: bool,
     /// D-pad Left or Right is physically held: keep the vehicle menu / radio / lights live.
     dpad_lr_held: bool,
-    /// v0.4.6: the mod sees the pad's raw buttons (XInput, or a mod publishing the DualSense
-    /// buttons). Without them an L3 clutch is read only through the horn action, which must then
-    /// stay enabled (see [`l3_clutch_may_silence_horn`]).
-    raw_pad: bool,
 }
 
 /// Pure filter: whether `c` may be disabled under `ctx`.
@@ -768,11 +753,6 @@ fn suppress_controller_conflicts_raw(
             d(CTRL_VEH_ATTACK2);
             d(CTRL_VEH_MELEE_RIGHT);
             d(CTRL_VEH_MELEE_HOLD);
-        }
-        ControllerClutch::L3 => {
-            if l3_clutch_may_silence_horn(ctx.raw_pad) {
-                d(CTRL_VEH_HORN);
-            }
         }
     }
 }
@@ -1130,7 +1110,6 @@ fn poll_controls_from_physics(now_ms: u64, mut mode: u8) -> PhysicsInputSnapshot
         dpad_lr_held: (pad_state.buttons & (XINPUT_DPAD_LEFT | XINPUT_DPAD_RIGHT)) != 0
             || ctrl_active_raw(CTRL_FRONTEND_LEFT)
             || ctrl_active_raw(CTRL_FRONTEND_RIGHT),
-        raw_pad: pad_state.connected,
     };
     // Effective clutch button for suppression: `Off` while armed (drive-by controls stay live).
     let clutch_cfg = effective_controller_clutch(cfg_clutch, armed_block);
@@ -2604,7 +2583,6 @@ enum ControllerClutch {
     Off = 0,
     LbL1 = 1,
     RbR1 = 2,
-    L3 = 3,
 }
 
 impl ControllerClutch {
@@ -2612,7 +2590,6 @@ impl ControllerClutch {
         match v {
             1 => Self::LbL1,
             2 => Self::RbR1,
-            3 => Self::L3,
             _ => Self::Off,
         }
     }
@@ -2620,8 +2597,7 @@ impl ControllerClutch {
         match self {
             Self::Off => Self::LbL1,
             Self::LbL1 => Self::RbR1,
-            Self::RbR1 => Self::L3,
-            Self::L3 => Self::Off,
+            Self::RbR1 => Self::Off,
         }
     }
     /// v0.4.2: PlayStation names with a PlayStation controller mod running, Xbox names otherwise.
@@ -2632,11 +2608,26 @@ impl ControllerClutch {
             (Self::LbL1, false) => "LB (Hold)",
             (Self::RbR1, true) => "R1 (Hold)",
             (Self::RbR1, false) => "RB (Hold)",
-            (Self::L3, true) => "L3 (Hold)",
-            (Self::L3, false) => "LS (Hold)",
         }
     }
 }
+
+/// v0.4.7: saved value of the removed L3 / LS clutch. L3 reaches the mod only as the horn
+/// (nitrous) action, so an L3 clutch always fired nitrous too.
+const LEGACY_CTRL_CLUTCH_L3: i64 = 3;
+
+/// v0.4.7 pure: the clutch button for a saved `mt.ctrl_clutch`, and whether it was the removed L3
+/// choice (moved to R1 once).
+fn migrate_ctrl_clutch(stored: i64) -> (ControllerClutch, bool) {
+    if stored == LEGACY_CTRL_CLUTCH_L3 {
+        (ControllerClutch::RbR1, true)
+    } else {
+        (ControllerClutch::from_i64(stored), false)
+    }
+}
+
+const L3_CLUTCH_MOVED_NOTICE: &str =
+    "Manual Transmission: L3 is no longer a clutch button (it also fires nitrous). Your controller clutch is now R1 / RB.";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum EngineBrakingMode {
@@ -3126,6 +3117,8 @@ struct State {
     kb_preset: KeyboardPreset,
     ctrl_preset: ControllerPreset,
     ctrl_clutch: ControllerClutch,
+    /// v0.4.7: on-screen notice still to show (retried until the game is up).
+    pending_notice: Option<&'static str>,
     trans_mode: TransMode,
     start_gear: StartGear,
 
@@ -3216,6 +3209,7 @@ impl State {
             kb_preset: KeyboardPreset::Default,
             ctrl_preset: ControllerPreset::Off,
             ctrl_clutch: ControllerClutch::Off,
+            pending_notice: None,
             trans_mode: TransMode::Manual,
             start_gear: StartGear::Neutral,
             auto_sel: AutoSel::N,
@@ -3309,7 +3303,13 @@ impl State {
         self.stall_engine = s.get_bool("mt.stall_engine").unwrap_or(true);
         self.kb_preset = KeyboardPreset::from_i64(s.get_i64("mt.kb_preset").unwrap_or(0));
         self.ctrl_preset = ControllerPreset::from_i64(s.get_i64("mt.ctrl_preset").unwrap_or(0));
-        self.ctrl_clutch = ControllerClutch::from_i64(s.get_i64("mt.ctrl_clutch").unwrap_or(0));
+        let (ctrl_clutch, l3_moved) = migrate_ctrl_clutch(s.get_i64("mt.ctrl_clutch").unwrap_or(0));
+        self.ctrl_clutch = ctrl_clutch;
+        if l3_moved {
+            let _ = s.set("mt.ctrl_clutch", self.ctrl_clutch as i64);
+            viper::log!("manual-transmission: saved controller clutch was L3 (removed in 0.4.7), switched to R1");
+            self.pending_notice = Some(L3_CLUTCH_MOVED_NOTICE);
+        }
         self.trans_mode = TransMode::from_i64(s.get_i64("mt.trans_mode").unwrap_or(0));
         HOOK_AUTO_MODE.store(self.trans_mode == TransMode::Automatic, Ordering::Relaxed);
         self.start_gear = StartGear::from_i64(s.get_i64("mt.start_gear").unwrap_or(0));
@@ -4039,12 +4039,10 @@ fn game_says_armed(g: &Game<'_>, me: &viper::Player<'_>) -> bool {
 fn clutch_game_controls(clutch: ControllerClutch) -> &'static [Control] {
     const LB: [Control; 4] = [CTRL_FRONTEND_LB, CTRL_VEH_AIM, CTRL_VEH_PASSENGER_AIM, CTRL_OPEN_TRUNK_MENU];
     const RB: [Control; 2] = [CTRL_FRONTEND_RB, CTRL_VEH_ATTACK];
-    const L3: [Control; 3] = [CTRL_FRONTEND_LS, CTRL_SCRIPT_LS, CTRL_VEH_HORN];
     match clutch {
         ControllerClutch::Off => &[],
         ControllerClutch::LbL1 => &LB,
         ControllerClutch::RbR1 => &RB,
-        ControllerClutch::L3 => &L3,
     }
 }
 
@@ -4059,7 +4057,6 @@ fn clutch_pad_bit(clutch: ControllerClutch) -> u16 {
         ControllerClutch::Off => 0,
         ControllerClutch::LbL1 => XINPUT_LB,
         ControllerClutch::RbR1 => XINPUT_RB,
-        ControllerClutch::L3 => XINPUT_LEFT_THUMB,
     }
 }
 
@@ -4324,7 +4321,6 @@ fn resolve_controller_clutch_input(
         ControllerClutch::Off => false,
         ControllerClutch::LbL1 => (xinput_buttons & XINPUT_LB) != 0 || game_down,
         ControllerClutch::RbR1 => (xinput_buttons & XINPUT_RB) != 0 || game_down,
-        ControllerClutch::L3 => (xinput_buttons & XINPUT_LEFT_THUMB) != 0 || game_down,
     }
 }
 
@@ -5156,6 +5152,11 @@ fn simulation_tick(g: &Game<'_>, state: &Rc<RefCell<State>>) -> Result<Flow> {
         st.reset_vehicle_state();
         return Ok(Flow::Continue);
     };
+    if let Some(text) = st.pending_notice {
+        if g.notify(text).is_ok() {
+            st.pending_notice = None;
+        }
+    }
     let Ok(Some(veh)) = me.vehicle() else {
         st.note_exit(now);
         st.process_pending_exit(g, now);
@@ -5417,7 +5418,6 @@ fn simulation_tick(g: &Game<'_>, state: &Rc<RefCell<State>>) -> Result<Flow> {
         let ctx = SuppressCtx {
             armed: armed_block,
             dpad_lr_held: (pad_state.buttons & (XINPUT_DPAD_LEFT | XINPUT_DPAD_RIGHT)) != 0,
-            raw_pad: pad_state.connected,
         };
         suppress_controller_conflicts_raw(eff_ctrl_preset, suppress_up, suppress_down, eff_ctrl_clutch, ctx);
         (up_e, down_e)
@@ -6622,7 +6622,7 @@ mod tests {
         assert!(armed_signal(false, 3000, 0, true));
         // Aim counts unless LB is the clutch or the shift-down button.
         assert!(aim_counts_as_armed(ControllerPreset::CircleSquare, ControllerClutch::RbR1));
-        assert!(aim_counts_as_armed(ControllerPreset::DpadUpDown, ControllerClutch::L3));
+        assert!(aim_counts_as_armed(ControllerPreset::DpadUpDown, ControllerClutch::RbR1));
         assert!(!aim_counts_as_armed(ControllerPreset::CircleSquare, ControllerClutch::LbL1));
         assert!(!aim_counts_as_armed(ControllerPreset::LbRb, ControllerClutch::Off));
     }
@@ -6665,11 +6665,24 @@ mod tests {
             assert!(!has(ControllerClutch::RbR1, k));
         }
         assert!(has(ControllerClutch::LbL1, CTRL_OPEN_TRUNK_MENU));
-        assert!(has(ControllerClutch::L3, CTRL_VEH_HORN));
         assert!(clutch_game_controls(ControllerClutch::Off).is_empty());
-        // v0.4.6: without raw pad buttons the L3 clutch must not silence its only source.
-        assert!(!l3_clutch_may_silence_horn(false));
-        assert!(l3_clutch_may_silence_horn(true));
+        // v0.4.7: no clutch button reads the horn / nitrous action.
+        for c in [ControllerClutch::LbL1, ControllerClutch::RbR1] {
+            assert!(!has(c, CTRL_VEH_HORN));
+        }
+    }
+
+    /// v0.4.7: a saved L3 clutch moves to R1 once; every other saved value is kept.
+    #[test]
+    fn v047_saved_l3_clutch_migrates_to_r1() {
+        assert_eq!(migrate_ctrl_clutch(LEGACY_CTRL_CLUTCH_L3), (ControllerClutch::RbR1, true));
+        assert_eq!(migrate_ctrl_clutch(0), (ControllerClutch::Off, false));
+        assert_eq!(migrate_ctrl_clutch(1), (ControllerClutch::LbL1, false));
+        assert_eq!(migrate_ctrl_clutch(2), (ControllerClutch::RbR1, false));
+        assert_eq!(migrate_ctrl_clutch(9), (ControllerClutch::Off, false));
+        // After the switch the saved value is R1, so the migration never fires twice.
+        let (c, _) = migrate_ctrl_clutch(LEGACY_CTRL_CLUTCH_L3);
+        assert_eq!(migrate_ctrl_clutch(c as i64), (ControllerClutch::RbR1, false));
     }
 
     #[test]
@@ -6737,14 +6750,14 @@ mod tests {
 
     #[test]
     fn armed_keeps_drive_by_controls_and_dpad_keeps_vehicle_menu() {
-        let armed = SuppressCtx { armed: true, dpad_lr_held: false, raw_pad: false };
+        let armed = SuppressCtx { armed: true, dpad_lr_held: false };
         assert!(!may_suppress(armed, CTRL_VEH_ATTACK));
         assert!(!may_suppress(armed, CTRL_VEH_AIM));
         assert!(!may_suppress(armed, CTRL_VEH_PASSENGER_ATTACK));
         assert!(may_suppress(armed, CTRL_VEH_CIN_CAM));
         let unarmed = SuppressCtx::default();
         assert!(may_suppress(unarmed, CTRL_VEH_ATTACK));
-        let dpad = SuppressCtx { armed: false, dpad_lr_held: true, raw_pad: false };
+        let dpad = SuppressCtx { armed: false, dpad_lr_held: true };
         assert!(!may_suppress(dpad, CTRL_VEH_NEXT_RADIO));
         assert!(!may_suppress(dpad, CTRL_VEH_HEADLIGHT));
         assert!(may_suppress(dpad, CTRL_VEH_DUCK));
@@ -7078,11 +7091,17 @@ mod tests {
         assert!(!key_conflicts_with_in_car_melee(Key::NumpadAdd));
         assert!(!key_conflicts_with_in_car_melee(Key::W));
 
-        // Controller clutch cycles Off -> LB/L1 -> RB/R1 -> L3 -> Off.
+        // Controller clutch cycles Off -> LB/L1 -> RB/R1 -> Off (v0.4.7: L3 removed).
         assert_eq!(ControllerClutch::Off.next(), ControllerClutch::LbL1);
         assert_eq!(ControllerClutch::LbL1.next(), ControllerClutch::RbR1);
-        assert_eq!(ControllerClutch::RbR1.next(), ControllerClutch::L3);
-        assert_eq!(ControllerClutch::L3.next(), ControllerClutch::Off);
+        assert_eq!(ControllerClutch::RbR1.next(), ControllerClutch::Off);
+        for ps in [true, false] {
+            let mut c = ControllerClutch::Off;
+            for _ in 0..3 {
+                assert!(!c.label(ps).contains("L3") && !c.label(ps).contains("LS"));
+                c = c.next();
+            }
+        }
 
         // In-game Keyboard Presets map cleanly.
         assert_eq!(KeyboardPreset::Default.shift_keys(), None);
@@ -7128,11 +7147,11 @@ mod tests {
             (true, false)
         );
 
-        // Controller clutch mapping for LB/L1, RB/R1, L3 via XInput & game fallback.
+        // Controller clutch mapping for LB/L1, RB/R1 via XInput & game fallback.
         assert!(!resolve_controller_clutch_input(ControllerClutch::Off, XINPUT_LB, true));
         assert!(resolve_controller_clutch_input(ControllerClutch::LbL1, XINPUT_LB, false));
         assert!(resolve_controller_clutch_input(ControllerClutch::RbR1, XINPUT_RB, false));
-        assert!(resolve_controller_clutch_input(ControllerClutch::L3, XINPUT_LEFT_THUMB, false));
+        assert!(!resolve_controller_clutch_input(ControllerClutch::RbR1, 0x0040, false)); // L3 bit
         assert!(resolve_controller_clutch_input(ControllerClutch::LbL1, 0, true));
     }
 
@@ -7976,7 +7995,7 @@ mod tests {
         ));
 
         // Armed + Auto-Clutch While Armed OFF (user opted out), v0.4.6:
-        // - Manual Clutch stays Manual, and Shift / an L3 clutch keep working while armed.
+        // - Manual Clutch stays Manual, and Shift keeps working while armed.
         // - An R1/L1 clutch button is still blocked: while armed it is fire/aim, never the clutch.
         assert!(!is_armed_auto_clutch_override(false, true));
         assert_eq!(effective_clutch_mode(ClutchMode::Manual, false, true), ClutchMode::Manual);
@@ -7985,14 +8004,10 @@ mod tests {
             effective_controller_clutch(ControllerClutch::RbR1, armed_clutch_block(false, ControllerClutch::RbR1, true)),
             ControllerClutch::Off
         );
-        assert!(!armed_clutch_block(false, ControllerClutch::L3, true));
-        assert_eq!(
-            effective_controller_clutch(ControllerClutch::L3, armed_clutch_block(false, ControllerClutch::L3, true)),
-            ControllerClutch::L3
-        );
+        assert!(!armed_clutch_block(false, ControllerClutch::Off, true));
         assert!(is_clutch_engaged_state_with_override(
             ClutchMode::Manual,
-            armed_clutch_block(false, ControllerClutch::L3, true),
+            armed_clutch_block(false, ControllerClutch::Off, true),
             1000,
             0,
             true, // Shift held as clutch
@@ -8026,10 +8041,9 @@ mod tests {
             assert!(armed_clutch_block(setting, ControllerClutch::LbL1, armed));
             assert!(!armed_clutch_block(setting, ControllerClutch::RbR1, false));
         }
-        // L3 / no pad clutch: blocked only with the setting on.
-        assert!(!armed_clutch_block(false, ControllerClutch::L3, armed));
+        // No pad clutch: blocked only with the setting on.
         assert!(!armed_clutch_block(false, ControllerClutch::Off, armed));
-        assert!(armed_clutch_block(true, ControllerClutch::L3, armed));
+        assert!(armed_clutch_block(true, ControllerClutch::Off, armed));
 
         // The press gate: an R1 press that starts armed (any source: pad, game action or a key)
         // stays ignored until released, even when the armed state ends mid-press.

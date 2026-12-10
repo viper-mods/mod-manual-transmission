@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.4.7
+
+- **L3 is no longer a controller clutch choice.** L3 reaches the mod only as the horn action, which
+  also fires nitrous, so an L3 clutch always cost nitrous. The Controller Clutch setting now cycles
+  Off, L1/LB and R1/RB. If your saved clutch button was L3, it switches to R1/RB once: the mod
+  logs it and shows a notice the first time you play.
+- The horn-suppression path and the extra L3 actions the clutch read are gone, so the horn and
+  nitrous on L3 are never touched by the mod's clutch.
+
 ## v0.4.6
 
 - **Fix: R1 (or L1) as the clutch never opens the clutch while armed.** With Auto-Clutch While
