@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.4.11
+
+- **Menu grouped into sub-menus.** The main page has the Manual Transmission switch and six groups:
+  Gearbox & Shifting (transmission mode, starting gear, rev limiter, shift throttle cut, engine
+  braking, keyboard preset), Clutch (clutch mode, auto-clutch while armed, creep, bite / launch,
+  stall), Controller Buttons (shift preset, controller clutch), Sound & Effects (exhaust pops, roll
+  coal, smoke intensity), HUD / Tachometer (gear & RPM HUD, speed units) and Debug (reset to
+  Neutral, control logging, a live status line). Every setting and its saved value is unchanged.
+- **The menu works with a controller** (Xbox or DualSense): hold both sticks in (L3 + R3) to open
+  it (with other mods' menus installed, pick Manual Transmission from the VIper Mods list), D-pad or
+  left stick to move, A / Cross to change a setting or open a group, B / Circle to go back and
+  close, LB / RB (L1 / R1) to page. Your shift and clutch buttons do nothing in the game while the
+  menu is open. Built on VIper aa18256e.
+- Debug: "Log Controls" writes which game controls read as held to the mod's log (the same as
+  `probe_controls = true`, now switchable in game; off at the next start).
+
 ## v0.4.10
 
 - **Load-based roll coal.** The exhaust smoke now follows engine load in every situation, not

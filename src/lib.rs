@@ -28,6 +28,7 @@ use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
+#[cfg(test)]
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::{RefCell, UnsafeCell};
@@ -600,28 +601,93 @@ const HUD_STATUS_CLUTCH: i32 = 1;
 const HUD_STATUS_STALL: i32 = 2;
 const HUD_STATUS_GRIND: i32 = 3;
 
-// Menu constants
+// Menu pages: the main page (master toggle + one row per group), then one page per group.
 const PAGE_MAIN: u32 = 0;
-const ROW_ENABLED: usize = 0;
-const ROW_CLUTCH_MODE: usize = 1;
-const ROW_AUTO_CLUTCH_ARMED: usize = 2;
-const ROW_SHOW_HUD: usize = 3;
-const ROW_SPEED_UNITS: usize = 4;
-const ROW_REV_LIMITER: usize = 5;
-const ROW_SHIFT_THROTTLE_CUT: usize = 6;
-const ROW_ENGINE_BRAKING: usize = 7;
-const ROW_CLUTCH_CREEP: usize = 8;
-const ROW_LAUNCH_BITE: usize = 9;
-const ROW_STALL_ENGINE: usize = 10;
-const ROW_KB_PRESET: usize = 11;
-const ROW_CTRL_PRESET: usize = 12;
-const ROW_CTRL_CLUTCH: usize = 13;
-const ROW_RESET_NEUTRAL: usize = 14;
-const ROW_TRANS_MODE: usize = 15;
-const ROW_START_GEAR: usize = 16;
-const ROW_FREE_REV_POPS: usize = 17;
-const ROW_ROLL_COAL: usize = 18;
-const ROW_SMOKE_INTENSITY: usize = 19;
+const PAGE_GEARBOX: u32 = 1;
+const PAGE_CLUTCH: u32 = 2;
+const PAGE_CONTROLLER: u32 = 3;
+const PAGE_SOUND: u32 = 4;
+const PAGE_HUD: u32 = 5;
+const PAGE_DEBUG: u32 = 6;
+
+/// One setting (or action) row of the menu; where it sits is [`page_items`]'s business, so a row
+/// keeps its handler and its saved key wherever it is shown.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Item {
+    Enabled,
+    ClutchMode,
+    AutoClutchArmed,
+    ShowHud,
+    SpeedUnits,
+    RevLimiter,
+    ShiftThrottleCut,
+    EngineBraking,
+    ClutchCreep,
+    LaunchBite,
+    StallEngine,
+    KbPreset,
+    CtrlPreset,
+    CtrlClutch,
+    ResetNeutral,
+    TransMode,
+    StartGear,
+    FreeRevPops,
+    RollCoal,
+    SmokeIntensity,
+    ProbeControls,
+    Status,
+}
+
+/// The group pages listed on the main page, in order: `(page, title)`.
+const GROUPS: [(u32, &str); 6] = [
+    (PAGE_GEARBOX, "Gearbox & Shifting"),
+    (PAGE_CLUTCH, "Clutch"),
+    (PAGE_CONTROLLER, "Controller Buttons"),
+    (PAGE_SOUND, "Sound & Effects"),
+    (PAGE_HUD, "HUD / Tachometer"),
+    (PAGE_DEBUG, "Debug"),
+];
+
+/// The setting rows of a page, top to bottom (the main page: only its first row; the group rows
+/// follow it).
+fn page_items(page: u32) -> &'static [Item] {
+    match page {
+        PAGE_MAIN => &[Item::Enabled],
+        PAGE_GEARBOX => &[
+            Item::TransMode,
+            Item::StartGear,
+            Item::RevLimiter,
+            Item::ShiftThrottleCut,
+            Item::EngineBraking,
+            Item::KbPreset,
+        ],
+        PAGE_CLUTCH => &[
+            Item::ClutchMode,
+            Item::AutoClutchArmed,
+            Item::ClutchCreep,
+            Item::LaunchBite,
+            Item::StallEngine,
+        ],
+        PAGE_CONTROLLER => &[Item::CtrlPreset, Item::CtrlClutch],
+        PAGE_SOUND => &[Item::FreeRevPops, Item::RollCoal, Item::SmokeIntensity],
+        PAGE_HUD => &[Item::ShowHud, Item::SpeedUnits],
+        PAGE_DEBUG => &[Item::ResetNeutral, Item::ProbeControls, Item::Status],
+        _ => &[],
+    }
+}
+
+/// The item a page row shows (`None`: a group row of the main page, or out of range).
+fn item_at(page: u32, row: usize) -> Option<Item> {
+    page_items(page).get(row).copied()
+}
+
+/// The group page a main-page row opens.
+fn group_at(row: usize) -> Option<(u32, &'static str)> {
+    row.checked_sub(page_items(PAGE_MAIN).len()).and_then(|i| GROUPS.get(i)).copied()
+}
+
+/// Control logging from the Debug page (or `probe_controls = true` in the mod's config).
+static PROBE_CONTROLS: AtomicBool = AtomicBool::new(false);
 
 // ---------------------------------------------------------------------------
 // Low-level verified memory & physics-hook helpers
@@ -6884,104 +6950,149 @@ struct MtMenu {
 }
 
 impl MtMenu {
-    fn build_rows(&self) -> Vec<Row> {
+    fn item_row(&self, item: Item) -> Row {
         let st = self.state.borrow();
         let ps = PS_NAMES.load(Ordering::Relaxed);
-        vec![
-            Row::toggle("Manual Transmission", st.enabled)
-                .description("Master toggle for real gearbox manual shifting in ground vehicles"),
-            Row::action("Clutch Mode")
-                .detail(st.clutch_mode.label())
-                .description("Auto Clutch shifts seamlessly; Manual Clutch requires Left Shift or Clutch action"),
-            Row::toggle("Auto-Clutch While Armed", st.auto_clutch_armed)
-                .description(if ps {
-                    "While holding or aiming a weapon (L1): Auto Clutch, clutch input ignored, drive-by aim/fire/reload never blocked (the L1/R1 shift preset pauses while armed). Off: R1/L1 still never work as the clutch while armed"
-                } else {
-                    "While holding or aiming a weapon (LB): Auto Clutch, clutch input ignored, drive-by aim/fire/reload never blocked (the LB/RB shift preset pauses while armed). Off: RB/LB still never work as the clutch while armed"
-                }),
-            Row::toggle("Show Gear & RPM HUD", st.show_hud)
-                .description("Bottom-right Scaleform gear, live CEngine tachometer, and speed overlay"),
-            Row::action("Speed Units")
-                .detail(st.speed_units.label())
-                .description("Switch HUD speed display between MPH and KM/H"),
-            Row::toggle("Rev Limiter Bounce", st.rev_limiter)
-                .description("Punchy fuel-cut bounce at the vehicle's real engine redline"),
-            Row::toggle("Shift Throttle Cut", st.shift_throttle_cut)
-                .description("Brief automatic throttle cut on upshifts; turn Off for full manual throttle / rev-matching"),
-            Row::action("Engine Braking")
-                .detail(st.engine_braking.label())
-                .description("High-RPM compression braking on lift-off & downshifts (Off / Normal / Strong)"),
-            Row::action("Clutch Creep")
-                .detail(st.clutch_creep.label())
-                .description("Off-throttle clutch creep in 1st & Reverse (Off / Gentle / Normal / Strong)"),
-            Row::action("Clutch Bite / Launch")
-                .detail(st.launch_bite.label())
-                .description("Preserves RPM & delivers punchy launch bite on clutch-drop, N->1st rev-launch, and burnout release"),
-            Row::toggle("Stall Engine (Manual Clutch)", st.stall_engine)
-                .description("Releasing clutch at low RPM in gear stalls engine; press throttle in N/clutch to restart"),
-            Row::action("Keyboard Preset")
-                .detail(st.kb_preset.label())
-                .description("Switch shift keys in-game; custom per-key bindings can also be edited in VIper Launcher -> Key Bindings"),
-            Row::action("Controller Shift Preset")
-                .detail(st.ctrl_preset.label(ps))
-                .description(if ps {
-                    "Controller buttons for shifting (Circle/Square suppresses short-tap cam/melee; hold >300ms still works)"
-                } else {
-                    "Controller buttons for shifting (B/X suppresses short-tap cam/melee; hold >300ms still works)"
-                }),
-            Row::action("Controller Clutch")
-                .detail(st.ctrl_clutch.label(ps))
-                .description(if ps {
-                    "Hold-to-clutch button on controller (L1 pairs well with Circle/Square shifting)"
-                } else {
-                    "Hold-to-clutch button on controller (LB pairs well with B/X shifting)"
-                }),
-            Row::action("Reset to Neutral")
-                .detail(format!("Now: {}", st.hud_gear().1))
-                .description("Immediately shift the active vehicle into Neutral (N)"),
-            Row::action("Transmission Mode")
-                .detail(st.trans_mode.label())
-                .description("Manual gears, or an automatic selector P R N D 2 1: shift up moves one notch toward 1, shift down toward P (P only when stopped). D shifts itself, 2 holds 1st-2nd, 1 holds 1st. Keybind: transmission_mode (End)"),
-            Row::action("Starting Gear")
-                .detail(st.start_gear.label())
-                .description(if ps {
-                    "Gear for a car that wasn't left running (unstarted, after loads/cutscenes). A car left running (double-tap Triangle) keeps its gear"
-                } else {
-                    "Gear for a car that wasn't left running (unstarted, after loads/cutscenes). A car left running (double-tap Y) keeps its gear"
-                }),
-            Row::toggle("Exhaust Pops in Neutral / Clutch-In", st.free_rev_pops)
-                .description("The game's exhaust backfire when you lift off the throttle at high revs while free-revving in Neutral or with the clutch in"),
-            Row::action("Roll Coal")
-                .detail(roll_coal_label(st.roll_coal))
-                .description("Black exhaust smoke. Load-based: smoke grows with engine load (hard acceleration, uphill, launches, high revs in a low gear, and free-revving in Neutral / clutch-in); light cruising gives none, lifting off clears it. Free-rev only: smoke only while free-revving, the game's own smoke in gear. Off: the game's own smoke. Which vehicles smoke comes from the game's vehicle effect data; the car's real throttle is never changed"),
-            Row::action("Smoke Intensity")
-                .detail(format!("{}%", st.smoke_intensity))
-                .description("Scales the roll-coal smoke (25% to 200%). Above 100% the smoke reaches full at a lower engine load"),
-        ]
+        match item {
+            Item::Enabled => Row::toggle("Manual Transmission", st.enabled)
+                    .description("Master toggle for real gearbox manual shifting in ground vehicles"),
+            Item::ClutchMode => Row::action("Clutch Mode")
+                    .detail(st.clutch_mode.label())
+                    .description("Auto Clutch shifts seamlessly; Manual Clutch requires Left Shift or Clutch action"),
+            Item::AutoClutchArmed => Row::toggle("Auto-Clutch While Armed", st.auto_clutch_armed)
+                    .description(if ps {
+                        "While holding or aiming a weapon (L1): Auto Clutch, clutch input ignored, drive-by aim/fire/reload never blocked (the L1/R1 shift preset pauses while armed). Off: R1/L1 still never work as the clutch while armed"
+                    } else {
+                        "While holding or aiming a weapon (LB): Auto Clutch, clutch input ignored, drive-by aim/fire/reload never blocked (the LB/RB shift preset pauses while armed). Off: RB/LB still never work as the clutch while armed"
+                    }),
+            Item::ShowHud => Row::toggle("Show Gear & RPM HUD", st.show_hud)
+                    .description("Bottom-right Scaleform gear, live CEngine tachometer, and speed overlay"),
+            Item::SpeedUnits => Row::action("Speed Units")
+                    .detail(st.speed_units.label())
+                    .description("Switch HUD speed display between MPH and KM/H"),
+            Item::RevLimiter => Row::toggle("Rev Limiter Bounce", st.rev_limiter)
+                    .description("Punchy fuel-cut bounce at the vehicle's real engine redline"),
+            Item::ShiftThrottleCut => Row::toggle("Shift Throttle Cut", st.shift_throttle_cut)
+                    .description("Brief automatic throttle cut on upshifts; turn Off for full manual throttle / rev-matching"),
+            Item::EngineBraking => Row::action("Engine Braking")
+                    .detail(st.engine_braking.label())
+                    .description("High-RPM compression braking on lift-off & downshifts (Off / Normal / Strong)"),
+            Item::ClutchCreep => Row::action("Clutch Creep")
+                    .detail(st.clutch_creep.label())
+                    .description("Off-throttle clutch creep in 1st & Reverse (Off / Gentle / Normal / Strong)"),
+            Item::LaunchBite => Row::action("Clutch Bite / Launch")
+                    .detail(st.launch_bite.label())
+                    .description("Preserves RPM & delivers punchy launch bite on clutch-drop, N->1st rev-launch, and burnout release"),
+            Item::StallEngine => Row::toggle("Stall Engine (Manual Clutch)", st.stall_engine)
+                    .description("Releasing clutch at low RPM in gear stalls engine; press throttle in N/clutch to restart"),
+            Item::KbPreset => Row::action("Keyboard Preset")
+                    .detail(st.kb_preset.label())
+                    .description("Switch shift keys in-game; custom per-key bindings can also be edited in VIper Launcher -> Key Bindings"),
+            Item::CtrlPreset => Row::action("Controller Shift Preset")
+                    .detail(st.ctrl_preset.label(ps))
+                    .description(if ps {
+                        "Controller buttons for shifting (Circle/Square suppresses short-tap cam/melee; hold >300ms still works)"
+                    } else {
+                        "Controller buttons for shifting (B/X suppresses short-tap cam/melee; hold >300ms still works)"
+                    }),
+            Item::CtrlClutch => Row::action("Controller Clutch")
+                    .detail(st.ctrl_clutch.label(ps))
+                    .description(if ps {
+                        "Hold-to-clutch button on controller (L1 pairs well with Circle/Square shifting)"
+                    } else {
+                        "Hold-to-clutch button on controller (LB pairs well with B/X shifting)"
+                    }),
+            Item::ResetNeutral => Row::action("Reset to Neutral")
+                    .detail(format!("Now: {}", st.hud_gear().1))
+                    .description("Immediately shift the active vehicle into Neutral (N)"),
+            Item::TransMode => Row::action("Transmission Mode")
+                    .detail(st.trans_mode.label())
+                    .description("Manual gears, or an automatic selector P R N D 2 1: shift up moves one notch toward 1, shift down toward P (P only when stopped). D shifts itself, 2 holds 1st-2nd, 1 holds 1st. Keybind: transmission_mode (End)"),
+            Item::StartGear => Row::action("Starting Gear")
+                    .detail(st.start_gear.label())
+                    .description(if ps {
+                        "Gear for a car that wasn't left running (unstarted, after loads/cutscenes). A car left running (double-tap Triangle) keeps its gear"
+                    } else {
+                        "Gear for a car that wasn't left running (unstarted, after loads/cutscenes). A car left running (double-tap Y) keeps its gear"
+                    }),
+            Item::FreeRevPops => Row::toggle("Exhaust Pops in Neutral / Clutch-In", st.free_rev_pops)
+                    .description("The game's exhaust backfire when you lift off the throttle at high revs while free-revving in Neutral or with the clutch in"),
+            Item::RollCoal => Row::action("Roll Coal")
+                    .detail(roll_coal_label(st.roll_coal))
+                    .description("Black exhaust smoke. Load-based: smoke grows with engine load (hard acceleration, uphill, launches, high revs in a low gear, and free-revving in Neutral / clutch-in); light cruising gives none, lifting off clears it. Free-rev only: smoke only while free-revving, the game's own smoke in gear. Off: the game's own smoke. Which vehicles smoke comes from the game's vehicle effect data; the car's real throttle is never changed"),
+            Item::SmokeIntensity => Row::action("Smoke Intensity")
+                    .detail(format!("{}%", st.smoke_intensity))
+                    .description("Scales the roll-coal smoke (25% to 200%). Above 100% the smoke reaches full at a lower engine load"),
+            Item::ProbeControls => Row::toggle("Log Controls", PROBE_CONTROLS.load(Ordering::Relaxed))
+                .description("Writes which game controls read as held to the mod's log whenever they change (for bug reports about buttons). Not saved: off at the next start"),
+            Item::Status => Row::action("Status")
+                .detail(format!(
+                    "Gear {}, {}{}",
+                    st.hud_gear().1,
+                    st.trans_mode.label(),
+                    if st.active_trans != 0 { ", car hooked" } else { "" }
+                ))
+                .description("What the mod sees now: the gear it holds, the transmission mode, and whether the car you drive is under its control"),
+        }
     }
 
-    fn build_page(&self) -> Page {
-        let title = format!("Manual Transmission v{}", MOD_VERSION);
-        Page::new(PAGE_MAIN, title, self.build_rows())
+    fn build_rows(&self, page: u32) -> Vec<Row> {
+        let mut rows: Vec<Row> = page_items(page).iter().map(|&i| self.item_row(i)).collect();
+        if page == PAGE_MAIN {
+            for (_, title) in GROUPS {
+                rows.push(Row::submenu(title));
+            }
+        }
+        rows
+    }
+
+    fn build_page(&self, page: u32) -> Page {
+        let title = match GROUPS.iter().find(|(p, _)| *p == page) {
+            Some((_, t)) => String::from(*t),
+            None => format!("Manual Transmission v{}", MOD_VERSION),
+        };
+        Page::new(page, title, self.build_rows(page))
     }
 }
 
 impl MenuHandler for MtMenu {
     fn open(&mut self, _g: &Game<'_>) -> Result<Page> {
-        Ok(self.build_page())
+        Ok(self.build_page(PAGE_MAIN))
+    }
+
+    fn tick(&mut self, _g: &Game<'_>, menu: &mut Menu) {
+        // The Debug page's Status row shows live values.
+        if let Some(page) = menu.page_mut() {
+            if page.id == PAGE_DEBUG {
+                let rows = self.build_rows(PAGE_DEBUG);
+                if rows != page.rows {
+                    page.set_rows(rows);
+                }
+            }
+        }
     }
 
     fn event(&mut self, g: &Game<'_>, menu: &mut Menu, ev: Event) -> Result<()> {
+        if let Event::Selected { page: PAGE_MAIN, row } = ev {
+            if let Some((page, _)) = group_at(row) {
+                menu.push(self.build_page(page));
+                return Ok(());
+            }
+        }
         let mut need_sync = false;
         {
             let mut st = self.state.borrow_mut();
             match ev {
-                Event::Toggled { page: PAGE_MAIN, row, on } => match row {
-                    ROW_ENABLED => {
+                Event::Toggled { page, row, on } => match item_at(page, row) {
+                    Some(Item::ProbeControls) => {
+                        PROBE_CONTROLS.store(on, Ordering::Relaxed);
+                        viper::log!("debug: control logging {}", if on { "on" } else { "off" });
+                    }
+                    Some(Item::Enabled) => {
                         st.enabled = on;
                         need_sync = true;
                     }
-                    ROW_AUTO_CLUTCH_ARMED => {
+                    Some(Item::AutoClutchArmed) => {
                         st.auto_clutch_armed = on;
                         HOOK_AUTO_CLUTCH_ARMED.store(on, Ordering::Relaxed);
                         if on && driver_armed_now(sys::now_ms()) {
@@ -6991,16 +7102,16 @@ impl MenuHandler for MtMenu {
                             HOOK_ANY_CLUTCH_HELD.store(false, Ordering::Relaxed);
                         }
                     }
-                    ROW_SHOW_HUD => {
+                    Some(Item::ShowHud) => {
                         st.show_hud = on;
                         if !st.show_hud {
                             st.hide_hud(g);
                         }
                     }
-                    ROW_REV_LIMITER => {
+                    Some(Item::RevLimiter) => {
                         st.rev_limiter = on;
                     }
-                    ROW_SHIFT_THROTTLE_CUT => {
+                    Some(Item::ShiftThrottleCut) => {
                         st.shift_throttle_cut = on;
                         HOOK_SHIFT_THROTTLE_CUT.store(on, Ordering::Relaxed);
                         if !on {
@@ -7008,17 +7119,17 @@ impl MenuHandler for MtMenu {
                             HOOK_SHIFT_CUT_UNTIL_MS.store(0, Ordering::Relaxed);
                         }
                     }
-                    ROW_STALL_ENGINE => {
+                    Some(Item::StallEngine) => {
                         st.stall_engine = on;
                     }
-                    ROW_FREE_REV_POPS => {
+                    Some(Item::FreeRevPops) => {
                         st.free_rev_pops = on;
                         st.pop_armed = false;
                     }
                     _ => return Ok(()),
                 },
-                Event::Selected { page: PAGE_MAIN, row } => match row {
-                    ROW_CLUTCH_MODE => {
+                Event::Selected { page, row } => match item_at(page, row) {
+                    Some(Item::ClutchMode) => {
                         st.clutch_mode = st.clutch_mode.toggle();
                         HOOK_MANUAL_CLUTCH.store(st.clutch_mode == ClutchMode::Manual, Ordering::Relaxed);
                         st.stall_accum_ms = 0;
@@ -7031,30 +7142,30 @@ impl MenuHandler for MtMenu {
                             }
                         }
                     }
-                    ROW_SPEED_UNITS => {
+                    Some(Item::SpeedUnits) => {
                         st.speed_units = st.speed_units.toggle();
                         HOOK_HUD_SPEED_UNITS.store(st.speed_units as u8, Ordering::Relaxed);
                     }
-                    ROW_ENGINE_BRAKING => {
+                    Some(Item::EngineBraking) => {
                         st.engine_braking = st.engine_braking.next();
                     }
-                    ROW_ROLL_COAL => {
+                    Some(Item::RollCoal) => {
                         st.roll_coal = (st.roll_coal + 2) % 3;
                         ROLL_COAL_MODE.store(st.roll_coal, Ordering::Relaxed);
                     }
-                    ROW_SMOKE_INTENSITY => {
+                    Some(Item::SmokeIntensity) => {
                         let i = SMOKE_INTENSITY_STEPS.iter().position(|&v| v == st.smoke_intensity).unwrap_or(3);
                         st.smoke_intensity = SMOKE_INTENSITY_STEPS[(i + 1) % SMOKE_INTENSITY_STEPS.len()];
                         SMOKE_INTENSITY_PCT.store(st.smoke_intensity, Ordering::Relaxed);
                     }
-                    ROW_CLUTCH_CREEP => {
+                    Some(Item::ClutchCreep) => {
                         st.clutch_creep = st.clutch_creep.next();
                         HOOK_CLUTCH_CREEP_MODE.store(st.clutch_creep as u8, Ordering::Relaxed);
                         if st.clutch_creep == ClutchCreepMode::Off {
                             HOOK_CREEP_ACTIVE.store(false, Ordering::Release);
                         }
                     }
-                    ROW_LAUNCH_BITE => {
+                    Some(Item::LaunchBite) => {
                         st.launch_bite = st.launch_bite.next();
                         HOOK_LAUNCH_BITE_MODE.store(st.launch_bite as u8, Ordering::Relaxed);
                         if st.launch_bite == LaunchBiteMode::Off {
@@ -7063,14 +7174,14 @@ impl MenuHandler for MtMenu {
                             HOOK_LAUNCH_DIR.store(0, Ordering::Relaxed);
                         }
                     }
-                    ROW_KB_PRESET => {
+                    Some(Item::KbPreset) => {
                         st.kb_preset = st.kb_preset.next();
                         st.prev_kb_preset_up = false;
                         st.prev_kb_preset_down = false;
                         st.kb_up_down_since = 0;
                         st.kb_down_down_since = 0;
                     }
-                    ROW_CTRL_PRESET => {
+                    Some(Item::CtrlPreset) => {
                         st.ctrl_preset = st.ctrl_preset.next();
                         st.prev_ctrl_up = false;
                         st.prev_ctrl_down = false;
@@ -7092,19 +7203,19 @@ impl MenuHandler for MtMenu {
                         HOOK_CTRL_CLUTCH.store(st.ctrl_clutch as u8, Ordering::Relaxed);
                         reset_physics_ctrl_state();
                     }
-                    ROW_CTRL_CLUTCH => {
+                    Some(Item::CtrlClutch) => {
                         st.ctrl_clutch = st.ctrl_clutch.next();
                         HOOK_CTRL_CLUTCH.store(st.ctrl_clutch as u8, Ordering::Relaxed);
                         HOOK_CTRL_CLUTCH_HELD.store(false, Ordering::Relaxed);
                     }
-                    ROW_TRANS_MODE => {
+                    Some(Item::TransMode) => {
                         st.trans_mode = st.trans_mode.toggle();
                         apply_trans_mode_switch(&mut st);
                     }
-                    ROW_START_GEAR => {
+                    Some(Item::StartGear) => {
                         st.start_gear = st.start_gear.toggle();
                     }
-                    ROW_RESET_NEUTRAL => {
+                    Some(Item::ResetNeutral) => {
                         st.gear = 0;
                         st.auto_sel = AutoSel::N;
                         HOOK_LOGICAL_GEAR.store(0, Ordering::Relaxed);
@@ -7127,7 +7238,8 @@ impl MenuHandler for MtMenu {
         }
 
         if let Some(page) = menu.page_mut() {
-            page.set_rows(self.build_rows());
+            let rows = self.build_rows(page.id);
+            page.set_rows(rows);
         }
         Ok(())
     }
@@ -7228,10 +7340,13 @@ fn register(m: &mut Mod) {
                 st.load_keybindings();
             }
             sync_tick_task(g, &s);
-            if probe_on {
+            PROBE_CONTROLS.store(probe_on, Ordering::Relaxed);
+            {
                 let mut p = probe::Probe::new();
                 g.every(16, move |g| {
-                    p.tick(g);
+                    if PROBE_CONTROLS.load(Ordering::Relaxed) {
+                        p.tick(g);
+                    }
                     Ok(Flow::Continue)
                 });
             }
@@ -7292,6 +7407,30 @@ fn register(m: &mut Mod) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn menu_groups_show_every_setting_once() {
+        let all = [
+            Item::Enabled, Item::ClutchMode, Item::AutoClutchArmed, Item::ShowHud, Item::SpeedUnits,
+            Item::RevLimiter, Item::ShiftThrottleCut, Item::EngineBraking, Item::ClutchCreep,
+            Item::LaunchBite, Item::StallEngine, Item::KbPreset, Item::CtrlPreset, Item::CtrlClutch,
+            Item::ResetNeutral, Item::TransMode, Item::StartGear, Item::FreeRevPops, Item::RollCoal,
+            Item::SmokeIntensity, Item::ProbeControls, Item::Status,
+        ];
+        let pages = [PAGE_MAIN, PAGE_GEARBOX, PAGE_CLUTCH, PAGE_CONTROLLER, PAGE_SOUND, PAGE_HUD, PAGE_DEBUG];
+        for item in all {
+            let n: usize = pages.iter().map(|&p| page_items(p).iter().filter(|&&i| i == item).count()).sum();
+            assert_eq!(n, 1, "{item:?} shown {n} times");
+        }
+        // The main page: the master switch, then one row per group, in order.
+        assert_eq!(item_at(PAGE_MAIN, 0), Some(Item::Enabled));
+        for (k, &(page, _)) in GROUPS.iter().enumerate() {
+            assert_eq!(group_at(1 + k), Some(GROUPS[k]));
+            assert!(!page_items(page).is_empty());
+        }
+        assert_eq!(group_at(0), None);
+        assert_eq!(group_at(1 + GROUPS.len()), None);
+    }
 
     #[test]
     fn engine_load_tracks_demand() {
