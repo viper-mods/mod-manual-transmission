@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.4.5
+
+- **Fix: R1 (RB) as the controller clutch now works on a native DualSense.** In a car the game
+  reports R1 only as the drive-by fire action, which the mod did not read, so without the
+  Keyboard & Mouse mod (or an Xbox pad) no R1 clutch press was ever seen. The clutch button is now
+  read from every action it drives in a vehicle (L1: also the held L1 action that lasts the whole
+  press, since the aim action drops out about a second in).
+- **Fix: Auto-Clutch While Armed with R1 as the clutch.** While L1 is held the game reports no R1
+  at all, so an R1 press held through a drive-by aim showed up as a new press the moment L1 was
+  let go and opened the clutch. Aim now stays armed for 0.3 s after L1 is released, so that press
+  counts as started while armed and stays ignored until R1 is released.
+- The clutch-press trace line's `frontend=` field is now `game=` (any game action of the clutch
+  button). The log file is `mods\viper-manual-transmission.log` in the game folder.
+- The startup log line shows the real mod version.
+
 ## v0.4.4
 
 - **Fix: no more crash when the menu opens.** The previous release was built on a VIper menu change (text that shrinks to fit) that made the game crash with a "device removed" error whenever this mod's menu opened. The menu is back to the VIper 0.2.24 one; your keys and settings are kept (VIper 8711262f).

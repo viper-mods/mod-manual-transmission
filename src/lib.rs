@@ -51,7 +51,7 @@ use viper_rt::ui::{self, Arg as MovieArg};
 
 viper::register!(register);
 
-const MOD_VERSION: &str = "0.4.1";
+const MOD_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 static TACH_GFX: &[u8] = include_bytes!("../movie/tachometer.gfx");
 
@@ -182,6 +182,8 @@ static HOOK_DRIVER_ARMED: AtomicBool = AtomicBool::new(false);
 static HOOK_ARMED_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 /// v0.4.1: drive-by aim (`INPUT_VEH_AIM`) is held right now (60 Hz), counted as armed.
 static HOOK_AIM_INTENT: AtomicBool = AtomicBool::new(false);
+/// v0.4.5: drive-by aim (L1) counts as armed until this time (see [`AIM_GRACE_MS`]).
+static HOOK_AIM_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 /// v0.4.1: the clutch press currently held started (or ran into) an armed moment: it is ignored
 /// until every clutch input is released.
 static HOOK_CLUTCH_PRESS_IGNORED: AtomicBool = AtomicBool::new(false);
@@ -339,6 +341,7 @@ const CTRL_VEH_GUN_TRIGGER: Control = Control::named("INPUT_VEH_GUN_TRIGGER");
 const CTRL_VEH_HORN: Control = Control::named("INPUT_VEH_HORN");
 const CTRL_VEH_SHUFFLE: Control = Control::named("INPUT_VEH_SHUFFLE");
 const CTRL_JUMP: Control = Control::named("INPUT_JUMP");
+const CTRL_OPEN_TRUNK_MENU: Control = Control::named("INPUT_OPEN_VEHICLE_TRUNK_MENU"); // L1 hold
 const CTRL_FRONTEND_LB: Control = Control::named("INPUT_FRONTEND_LB");
 const CTRL_FRONTEND_RB: Control = Control::named("INPUT_FRONTEND_RB");
 const CTRL_FRONTEND_LT: Control = Control::named("INPUT_FRONTEND_LT");
@@ -392,6 +395,10 @@ const GRIND_FLASH_MS: u64 = 550;
 const STALL_HOLD_MS: u64 = 380;
 /// v0.4.1: how long the driver keeps counting as armed after the last tick that saw a weapon.
 const ARMED_GRACE_MS: u64 = 1500;
+/// v0.4.5: L1 aim stays armed this long after release. While L1 is held the game reports no R1 at
+/// all (the wheel / aim takes it), so an R1 press held through the aim first shows up in the very
+/// tick L1 is let go; the grace makes it a press that started armed, ignored until released.
+const AIM_GRACE_MS: u64 = 300;
 // Minimum TTL (ms) enforced by `hooked_set_channel` on intercepted `VehicleControl_SetChannel`
 // writes (`orig_ttl_ms` can be 0 on native per-frame driver input; clamping below 50 ms would let
 // the 0.0 throttle override expire before the next physics sub-step!).
@@ -766,6 +773,7 @@ fn reset_physics_ctrl_state() {
     HOOK_DRIVER_ARMED.store(false, Ordering::Relaxed);
     HOOK_ARMED_UNTIL_MS.store(0, Ordering::Relaxed);
     HOOK_AIM_INTENT.store(false, Ordering::Relaxed);
+    HOOK_AIM_UNTIL_MS.store(0, Ordering::Relaxed);
     HOOK_CLUTCH_PRESS_IGNORED.store(false, Ordering::Relaxed);
     HOOK_SHIFT_CUT_UNTIL_MS.store(0, Ordering::Relaxed);
     HOOK_CLUTCH_LATCH_UNTIL_MS.store(0, Ordering::Relaxed);
@@ -1048,10 +1056,14 @@ fn poll_controls_from_physics(now_ms: u64, mut mode: u8) -> PhysicsInputSnapshot
         && aim_input_held(
             ctrl_active_raw(CTRL_VEH_AIM),
             ctrl_active_raw(CTRL_VEH_PASSENGER_AIM),
-            ctrl_active_raw(CTRL_FRONTEND_LB),
+            // v0.4.5: the L1 hold reads as `INPUT_OPEN_VEHICLE_TRUNK_MENU` for its whole length,
+            // while `INPUT_VEH_AIM` and `INPUT_FRONTEND_LB` drop out about a second into it.
+            ctrl_active_raw(CTRL_FRONTEND_LB) || ctrl_active_raw(CTRL_OPEN_TRUNK_MENU),
             pad_state.buttons,
         );
-    let aim_intent = auto_clutch_armed && aim_held;
+    let mut aim_until = HOOK_AIM_UNTIL_MS.load(Ordering::Relaxed);
+    let aim_intent = auto_clutch_armed && step_aim_grace(aim_held, now_ms, &mut aim_until);
+    HOOK_AIM_UNTIL_MS.store(aim_until, Ordering::Relaxed);
     HOOK_AIM_INTENT.store(aim_intent, Ordering::Release);
     let driver_armed = driver_armed || aim_intent;
     let armed_override = is_armed_auto_clutch_override(auto_clutch_armed, driver_armed);
@@ -1103,12 +1115,7 @@ fn poll_controls_from_physics(now_ms: u64, mut mode: u8) -> PhysicsInputSnapshot
 
     // Read the configured clutch button even while armed so the press gate below can see a press
     // that started armed and keep ignoring it until release.
-    let game_clutch = match cfg_clutch {
-        ControllerClutch::Off => false,
-        ControllerClutch::LbL1 => ctrl_active_raw(CTRL_FRONTEND_LB),
-        ControllerClutch::RbR1 => ctrl_active_raw(CTRL_FRONTEND_RB),
-        ControllerClutch::L3 => ctrl_active_raw(CTRL_FRONTEND_LS),
-    };
+    let game_clutch = game_clutch_down_raw(cfg_clutch);
     let raw_ctrl_clutch_down =
         resolve_controller_clutch_input(cfg_clutch, pad_state.buttons, game_clutch);
 
@@ -3328,18 +3335,9 @@ impl State {
         if HOOK_INSTALLED.load(Ordering::Acquire) && HOOK_CTRL_CLUTCH_HELD.load(Ordering::Acquire) {
             return true;
         }
-        let game_down = match self.ctrl_clutch {
-            ControllerClutch::Off => false,
-            ControllerClutch::LbL1 => {
-                ctrl_active(g, CTRL_FRONTEND_LB) || ctrl_active(g, CTRL_VEH_AIM)
-            }
-            ControllerClutch::RbR1 => {
-                ctrl_active(g, CTRL_FRONTEND_RB) || ctrl_active(g, CTRL_VEH_HANDBRAKE)
-            }
-            ControllerClutch::L3 => {
-                ctrl_active(g, CTRL_FRONTEND_LS) || ctrl_active(g, CTRL_VEH_HORN)
-            }
-        };
+        let game_down = clutch_game_controls(self.ctrl_clutch)
+            .iter()
+            .any(|&c| ctrl_active(g, c));
         resolve_controller_clutch_input(self.ctrl_clutch, xinput_buttons, game_down)
     }
 
@@ -3924,6 +3922,15 @@ fn aim_counts_as_armed(preset: ControllerPreset, clutch: ControllerClutch) -> bo
     clutch != ControllerClutch::LbL1 && preset != ControllerPreset::LbRb
 }
 
+/// v0.4.5 pure: aim held now, or released less than [`AIM_GRACE_MS`] ago.
+fn step_aim_grace(aim_held: bool, now_ms: u64, until_ms: &mut u64) -> bool {
+    if aim_held {
+        *until_ms = now_ms.saturating_add(AIM_GRACE_MS);
+        return true;
+    }
+    now_ms < *until_ms
+}
+
 /// v0.4.2 pure: L1/LB aim is held on any source. A native DualSense reaches the mod only through
 /// the game's actions unless another mod publishes its raw buttons, so every action is checked.
 fn aim_input_held(veh_aim: bool, passenger_aim: bool, frontend_lb: bool, pad_buttons: u16) -> bool {
@@ -3934,6 +3941,30 @@ fn aim_input_held(veh_aim: bool, passenger_aim: bool, frontend_lb: bool, pad_but
 /// (drive-by aim), since in a vehicle the weapon is only in hand once the drive-by starts.
 fn game_says_armed(g: &Game<'_>, me: &viper::Player<'_>) -> bool {
     me.weapon_in_hand().ok().flatten().is_some() || me.is_armed().unwrap_or(false) || g.is_aiming()
+}
+
+/// v0.4.5: every game action the configured clutch button drives in a vehicle. A native
+/// DualSense (no XInput, and no raw buttons on the VIper bus outside mod menus) reaches the mod only
+/// through these. Measured in a car on the game's own pad path: R1 drives `INPUT_VEH_ATTACK`
+/// (drive-by fire), while `INPUT_FRONTEND_RB` stays up, so 0.4.3 never saw an R1 clutch press.
+/// L1 drives `INPUT_VEH_AIM` only for about a second of a hold; `INPUT_OPEN_VEHICLE_TRUNK_MENU`
+/// stays held. Pad A is the handbrake in GTA VI, so `INPUT_VEH_HANDBRAKE` is not an R1 source.
+/// None of these may be in the clutch's own suppression list: a disabled action reads as up.
+fn clutch_game_controls(clutch: ControllerClutch) -> &'static [Control] {
+    const LB: [Control; 4] = [CTRL_FRONTEND_LB, CTRL_VEH_AIM, CTRL_VEH_PASSENGER_AIM, CTRL_OPEN_TRUNK_MENU];
+    const RB: [Control; 2] = [CTRL_FRONTEND_RB, CTRL_VEH_ATTACK];
+    const L3: [Control; 2] = [CTRL_FRONTEND_LS, CTRL_VEH_HORN];
+    match clutch {
+        ControllerClutch::Off => &[],
+        ControllerClutch::LbL1 => &LB,
+        ControllerClutch::RbR1 => &RB,
+        ControllerClutch::L3 => &L3,
+    }
+}
+
+/// Whether any game action of the clutch button is held (thread-safe, see [`ctrl_active_raw`]).
+fn game_clutch_down_raw(clutch: ControllerClutch) -> bool {
+    clutch_game_controls(clutch).iter().any(|&c| ctrl_active_raw(c))
 }
 
 /// Raw pad bit of the configured clutch button (0 for `Off`).
@@ -3948,7 +3979,7 @@ fn clutch_pad_bit(clutch: ControllerClutch) -> u16 {
 
 /// Names of the clutch-press trace bits, in [`clutch_trace_bits`] order.
 const CLUTCH_TRACE_NAMES: [&str; 11] = [
-    "pad", "frontend", "handbrake", "veh_attack", "aim", "game_armed", "armed_grace", "armed",
+    "pad", "game", "handbrake", "veh_attack", "aim", "game_armed", "armed_grace", "armed",
     "allowed", "auto_clutch_armed", "key",
 ];
 
@@ -3957,7 +3988,7 @@ fn clutch_trace_bits(flags: &[bool]) -> u32 {
     flags.iter().enumerate().fold(0, |acc, (i, &f)| acc | ((f as u32) << i))
 }
 
-/// v0.4.2 pure: `"pad=1 frontend=0 ..."` for the log.
+/// v0.4.2 pure: `"pad=1 game=0 ..."` for the log (`game`: any game action of the clutch button).
 fn clutch_trace_line(bits: u32) -> String {
     let mut out = String::new();
     for (i, name) in CLUTCH_TRACE_NAMES.iter().enumerate() {
@@ -6428,11 +6459,43 @@ mod tests {
     }
 
     #[test]
+    fn v045_aim_grace_outlasts_the_l1_release() {
+        let mut until = 0;
+        assert!(!step_aim_grace(false, 1000, &mut until));
+        assert!(step_aim_grace(true, 1000, &mut until));
+        assert_eq!(until, 1000 + AIM_GRACE_MS);
+        // R1 surfaces in the tick L1 is let go: still armed, so the press is ignored until release.
+        assert!(step_aim_grace(false, 1016, &mut until));
+        let mut ignored = false;
+        assert!(!step_armed_clutch_gate(true, true, &mut ignored));
+        assert!(!step_aim_grace(false, 1000 + AIM_GRACE_MS, &mut until));
+        assert!(!step_armed_clutch_gate(false, true, &mut ignored), "held press stays ignored");
+        assert!(step_armed_clutch_gate(false, false, &mut ignored));
+        assert!(step_armed_clutch_gate(false, true, &mut ignored), "a new press after release counts");
+    }
+
+    #[test]
+    fn v045_clutch_buttons_read_their_in_vehicle_actions() {
+        let has = |c: ControllerClutch, k: Control| clutch_game_controls(c).iter().any(|x| x.hash() == k.hash());
+        // R1 in a car is drive-by fire (`INPUT_VEH_ATTACK`); pad A is the handbrake.
+        assert!(has(ControllerClutch::RbR1, CTRL_VEH_ATTACK));
+        assert!(has(ControllerClutch::RbR1, CTRL_FRONTEND_RB));
+        assert!(!has(ControllerClutch::RbR1, CTRL_VEH_HANDBRAKE));
+        // The R1 clutch's own suppression list must not hide its source.
+        for k in [CTRL_VEH_HANDBRAKE, CTRL_VEH_ATTACK2, CTRL_VEH_MELEE_RIGHT, CTRL_VEH_MELEE_HOLD] {
+            assert!(!has(ControllerClutch::RbR1, k));
+        }
+        assert!(has(ControllerClutch::LbL1, CTRL_OPEN_TRUNK_MENU));
+        assert!(has(ControllerClutch::L3, CTRL_VEH_HORN));
+        assert!(clutch_game_controls(ControllerClutch::Off).is_empty());
+    }
+
+    #[test]
     fn v042_clutch_trace_line_names_every_flag() {
         let bits = clutch_trace_bits(&[true, false, true]);
         assert_eq!(bits, 0b101);
         let line = clutch_trace_line(bits);
-        assert!(line.starts_with("pad=1 frontend=0 handbrake=1 veh_attack=0"));
+        assert!(line.starts_with("pad=1 game=0 handbrake=1 veh_attack=0"));
         assert!(line.ends_with("key=0"));
         assert_eq!(line.split(' ').count(), CLUTCH_TRACE_NAMES.len());
     }
