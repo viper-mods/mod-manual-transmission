@@ -1,4 +1,4 @@
-//! Manual Transmission (`viper_manual_transmission` v0.4.6) for GTA VI (VIper).
+//! Manual Transmission (`viper_manual_transmission` v0.4.8) for GTA VI (VIper).
 //!
 //! Hooks directly into GTA VI 1.0.2.1's real drivetrain physics (`CTransmission` + `CEngine`):
 //! - Verified call-site hook on `CTransmission::Update` (`0x0519_8B80` -> `0x0519_98F0`) running
@@ -136,6 +136,43 @@ const CENGINE_MAX_OMEGA_OFF: usize = 0x70;  // f32 rad/s (redline)
 const CENGINE_IDLE_OMEGA_OFF: usize = 0x74; // f32 rad/s (idle)
 const RAD_S_TO_RPM: f32 = 9.549_296_6;      // 60 / (2 * pi), verified at 0x615d520
 
+// v0.4.8 engine audio. The engine sound reads its inputs once per update from a snapshot built by
+// `0x0083_E8E0` (revs from `CEngine::omega`/idle/redline, clutch, brake, gear, and the throttle
+// from `VehicleControl_GetThrottle` = the `KEY_THROTTLE` channel, called twice). In Neutral /
+// clutch-in the mod holds that channel at 0 (no creep), so the sound stayed off-throttle. Only these
+// two calls are redirected: physics and every other reader still see 0.
+const GET_THROTTLE_RVA: u32 = 0x04EC_2D60;
+const GET_THROTTLE_SIG: &[u8] = &[
+    0x48, 0x83, 0xEC, 0x28, 0x48, 0x8D, 0x54, 0x24, 0x20, 0x49, 0xB8, 0x00, 0x00, 0x00, 0x00, 0xDC,
+    0x51, 0x01, 0xEA,
+];
+const AUDIO_THROTTLE_CALL_RVAS: [u32; 2] = [0x0083_E959, 0x0083_E966];
+const AUDIO_THROTTLE_CALL_ORIG: [[u8; 5]; 2] =
+    [[0xE8, 0x02, 0x44, 0x68, 0x04], [0xE8, 0xF5, 0x43, 0x68, 0x04]];
+/// `mov rcx,rax; mov rbx,rax; call GetThrottle; mov rcx,rbx; vmovss [rsi+8],xmm0; call
+/// GetThrottle; mov rcx,rbx; vmovss [rsi+0xC],xmm0` inside the snapshot builder.
+const AUDIO_SNAPSHOT_SIG_RVA: u32 = 0x0083_E953;
+const AUDIO_SNAPSHOT_SIG: &[u8] = &[
+    0x48, 0x89, 0xC1, 0x48, 0x89, 0xC3, 0xE8, 0x02, 0x44, 0x68, 0x04, 0x48, 0x89, 0xD9, 0xC5, 0xFA,
+    0x11, 0x46, 0x08, 0xE8, 0xF5, 0x43, 0x68, 0x04, 0x48, 0x89, 0xD9, 0xC5, 0xFA, 0x11, 0x46, 0x0C,
+];
+/// The game's own vehicle exhaust event entry (`0x0453_4990(CVehicle*, event hash)`): audio entity
+/// -> its `engine` sound -> one-shot `0x0084_07B0` (the game's 61-frame cooldown applies). The
+/// game's event dispatcher sends `backfire` here.
+const EXHAUST_EVENT_RVA: u32 = 0x0453_4990;
+const EXHAUST_EVENT_SIG: &[u8] = &[
+    0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x85, 0xC9, 0x74, 0x2D, 0x8B, 0x89, 0x9C, 0x00, 0x00, 0x00,
+];
+const JOAAT_BACKFIRE: u32 = 0x5F6B_9093;
+/// Lift-off pop: armed once the throttle reached this while free-revving...
+const POP_ARM_THROTTLE: f32 = 0.5;
+/// ...fires when it drops to this...
+const POP_LIFT_THROTTLE: f32 = 0.15;
+/// ...while the revs are still at least this share of the rev range.
+const POP_MIN_REV_RATIO: f32 = 0.45;
+/// At most one mod-triggered pop per this long (the game's own cooldown is ~1 s at 60 fps).
+const POP_COOLDOWN_MS: u64 = 900;
+
 // ---------------------------------------------------------------------------
 // Shared atomic state between 60 Hz UI/input tick and physics-thread hook
 // ---------------------------------------------------------------------------
@@ -168,6 +205,12 @@ static HOOK_CTRL_MODE: AtomicU8 = AtomicU8::new(CTRL_OVERRIDE_OFF);
 static HOOK_CMD_THROTTLE: AtomicU32 = AtomicU32::new(0);
 static HOOK_CMD_BRAKE: AtomicU32 = AtomicU32::new(0);
 static HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
+static AUDIO_HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
+/// Highest throttle the engine sound was given by the free-rev override since the throttle went
+/// down (f32 bits); moved to `HOOK_REV_RELEASE_AUDIO` with the `free-rev release` trace.
+static HOOK_AUDIO_THROTTLE_PEAK_BITS: AtomicU32 = AtomicU32::new(0);
+static HOOK_REV_RELEASE_AUDIO: AtomicU32 = AtomicU32::new(0);
+static POP_SEQ: AtomicU32 = AtomicU32::new(0);
 static CTRL_HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
 static ORIG_SET_CHAN: AtomicUsize = AtomicUsize::new(0);
 
@@ -474,6 +517,7 @@ const ROW_CTRL_CLUTCH: usize = 13;
 const ROW_RESET_NEUTRAL: usize = 14;
 const ROW_TRANS_MODE: usize = 15;
 const ROW_START_GEAR: usize = 16;
+const ROW_FREE_REV_POPS: usize = 17;
 
 // ---------------------------------------------------------------------------
 // Low-level verified memory & physics-hook helpers
@@ -1332,6 +1376,11 @@ fn poll_controls_from_physics(now_ms: u64, mut mode: u8) -> PhysicsInputSnapshot
         let peak = f32::from_bits(HOOK_REV_PEAK_OMEGA_BITS.swap(0, Ordering::Relaxed));
         let rpm = if peak.is_finite() { (peak * RAD_S_TO_RPM).clamp(0.0, 20_000.0) as u32 } else { 0 };
         HOOK_REV_RELEASE_RPM.store(rpm, Ordering::Release);
+        let audio = f32::from_bits(HOOK_AUDIO_THROTTLE_PEAK_BITS.swap(0, Ordering::Relaxed));
+        HOOK_REV_RELEASE_AUDIO.store(
+            if audio.is_finite() { (audio.clamp(0.0, 1.0) * 100.0) as u32 } else { 0 },
+            Ordering::Release,
+        );
         HOOK_REV_RELEASE_SEQ.fetch_add(1, Ordering::AcqRel);
     }
     if revving && !was_revving {
@@ -2099,6 +2148,161 @@ fn install_gearbox_hook() -> core::result::Result<HookStatus, &'static str> {
         }
         Err(_) => Err("redirect_with_tail_jumps failed at 0x0519_8B80"),
     }
+}
+
+/// v0.4.8: the engine sound's throttle. Free-revving the player's car (Neutral / clutch in, engine
+/// running): the driver's throttle; otherwise exactly what the game would read.
+extern "C" fn hooked_audio_throttle(ctrl: usize) -> f32 {
+    // SAFETY: `GET_THROTTLE_SIG` verified before the call sites were redirected.
+    let orig: extern "C" fn(usize) -> f32 = unsafe { core::mem::transmute(game_addr(GET_THROTTLE_RVA)) };
+    let real = orig(ctrl);
+    let free_rev = ctrl != 0
+        && ctrl == TARGET_CTRL_PTR.load(Ordering::Acquire)
+        && HOOK_MODE.load(Ordering::Acquire) == HOOK_MODE_DISENGAGED
+        && HOOK_FREE_REV_ACTIVE.load(Ordering::Acquire);
+    if !free_rev {
+        return real;
+    }
+    let t = audio_free_rev_throttle(real, f32::from_bits(HOOK_FREE_REV_THROTTLE_BITS.load(Ordering::Relaxed)));
+    if t > 0.0 {
+        HOOK_AUDIO_THROTTLE_PEAK_BITS.fetch_max(t.to_bits(), Ordering::Relaxed);
+    }
+    t
+}
+
+/// Pure: what the engine sound hears while free-revving: the game's value or the driver's
+/// free-rev throttle, whichever is higher.
+fn audio_free_rev_throttle(game: f32, free_rev: f32) -> f32 {
+    let g = if game.is_finite() { game } else { 0.0 };
+    let f = if free_rev.is_finite() { free_rev.clamp(0.0, 1.0) } else { 0.0 };
+    g.max(f)
+}
+
+fn audio_verified() -> bool {
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    match STATE.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            let ok = sig_matches(GET_THROTTLE_RVA, GET_THROTTLE_SIG)
+                && sig_matches(AUDIO_SNAPSHOT_SIG_RVA, AUDIO_SNAPSHOT_SIG);
+            STATE.store(if ok { 1 } else { 2 }, Ordering::Relaxed);
+            ok
+        }
+    }
+}
+
+fn exhaust_event_verified() -> bool {
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    match STATE.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            let ok = sig_matches(EXHAUST_EVENT_RVA, EXHAUST_EVENT_SIG);
+            STATE.store(if ok { 1 } else { 2 }, Ordering::Relaxed);
+            ok
+        }
+    }
+}
+
+fn install_audio_throttle_hook() -> core::result::Result<HookStatus, &'static str> {
+    if AUDIO_HOOK_INSTALLED.load(Ordering::Acquire) {
+        return Ok(HookStatus::AlreadyPatched);
+    }
+    if !audio_verified() {
+        return Err("engine audio signatures did not match GTA VI 1.0.2.1");
+    }
+    let base = hooks::game_base();
+    let size = hooks::game_size();
+    if base == 0 || size == 0 {
+        return Err("game image base unavailable");
+    }
+    let sites = AUDIO_THROTTLE_CALL_RVAS.map(|rva| CallSite {
+        call_rva: rva,
+        original_rva: GET_THROTTLE_RVA,
+        replacement: hooked_audio_throttle as *const c_void,
+    });
+    // SAFETY: both sites verified (`AUDIO_SNAPSHOT_SIG`); `redirect_with_tail_jumps` checks each
+    // stock 5-byte call again before patching.
+    match unsafe { hooks::redirect_with_tail_jumps(base, size, &sites, &[]) } {
+        Ok(HookStatus::Installed) => {
+            AUDIO_HOOK_INSTALLED.store(true, Ordering::Release);
+            Ok(HookStatus::Installed)
+        }
+        // Another mod already redirected the engine sound's throttle: leave it alone.
+        Ok(HookStatus::AlreadyPatched) => Ok(HookStatus::AlreadyPatched),
+        Err(_) => Err("redirect_with_tail_jumps failed at 0x0083_E959"),
+    }
+}
+
+fn uninstall_audio_throttle_hook() {
+    if !AUDIO_HOOK_INSTALLED.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let base = hooks::game_base();
+    let size = hooks::game_size();
+    if base == 0 || size == 0 {
+        return;
+    }
+    for (rva, orig) in AUDIO_THROTTLE_CALL_RVAS.iter().zip(AUDIO_THROTTLE_CALL_ORIG.iter()) {
+        let site_addr = base + *rva as usize;
+        if !readable(site_addr, 5) {
+            continue;
+        }
+        // SAFETY: restoring the exact original `call GetThrottle` at a verified audio call site.
+        unsafe {
+            let mut live = [0u8; 5];
+            core::ptr::copy_nonoverlapping(site_addr as *const u8, live.as_mut_ptr(), 5);
+            if live != *orig && live[0] == 0xE8 {
+                let _ = hooks::patch_bytes(base, size, *rva, orig, &live, false);
+            }
+        }
+    }
+}
+
+/// Plays the game's exhaust backfire on `veh_ptr` (the game's own event entry, see
+/// [`EXHAUST_EVENT_RVA`]). Game thread only.
+fn trigger_exhaust_backfire(veh_ptr: usize) -> bool {
+    if !exhaust_event_verified() || !plausible(veh_ptr) || !readable(veh_ptr + g_layout::entity::ID, 4) {
+        return false;
+    }
+    // SAFETY: signature verified; the entry null-checks the vehicle, its audio entity and engine sound.
+    unsafe {
+        let f: extern "C" fn(usize, u32) = core::mem::transmute(game_addr(EXHAUST_EVENT_RVA));
+        f(veh_ptr, JOAAT_BACKFIRE);
+    }
+    true
+}
+
+/// v0.4.8 pure: lift-off pop while free-revving. Arms once the throttle reaches
+/// [`POP_ARM_THROTTLE`] at [`POP_MIN_REV_RATIO`] revs or more, and fires (once) when it drops to
+/// [`POP_LIFT_THROTTLE`] with the revs still that high, at most every [`POP_COOLDOWN_MS`].
+fn lift_off_pop_step(
+    armed: &mut bool,
+    last_pop_ms: &mut u64,
+    now_ms: u64,
+    free_rev: bool,
+    throttle: f32,
+    rev_ratio: f32,
+) -> bool {
+    if !free_rev || !throttle.is_finite() || !rev_ratio.is_finite() {
+        *armed = false;
+        return false;
+    }
+    if throttle >= POP_ARM_THROTTLE && rev_ratio >= POP_MIN_REV_RATIO {
+        *armed = true;
+        return false;
+    }
+    if *armed && throttle <= POP_LIFT_THROTTLE {
+        *armed = false;
+        if rev_ratio >= POP_MIN_REV_RATIO
+            && (*last_pop_ms == 0 || now_ms.saturating_sub(*last_pop_ms) >= POP_COOLDOWN_MS)
+        {
+            *last_pop_ms = now_ms;
+            return true;
+        }
+    }
+    false
 }
 
 fn uninstall_gearbox_hook() {
@@ -3109,6 +3313,10 @@ struct State {
     show_hud: bool,
     speed_units: SpeedUnits,
     rev_limiter: bool,
+    /// v0.4.8: exhaust backfire on a high-rev lift-off in Neutral / clutch-in.
+    free_rev_pops: bool,
+    pop_armed: bool,
+    last_pop_ms: u64,
     shift_throttle_cut: bool,
     engine_braking: EngineBrakingMode,
     clutch_creep: ClutchCreepMode,
@@ -3201,6 +3409,9 @@ impl State {
             show_hud: true,
             speed_units: SpeedUnits::Mph,
             rev_limiter: true,
+            free_rev_pops: true,
+            pop_armed: false,
+            last_pop_ms: 0,
             shift_throttle_cut: true,
             engine_braking: EngineBrakingMode::Normal,
             clutch_creep: ClutchCreepMode::Normal,
@@ -3281,6 +3492,7 @@ impl State {
         self.speed_units = SpeedUnits::from_i64(s.get_i64("mt.units").unwrap_or(0));
         HOOK_HUD_SPEED_UNITS.store(self.speed_units as u8, Ordering::Relaxed);
         self.rev_limiter = s.get_bool("mt.rev_limiter").unwrap_or(true);
+        self.free_rev_pops = s.get_bool("mt.free_rev_pops").unwrap_or(true);
         self.shift_throttle_cut = s.get_bool("mt.shift_throttle_cut").unwrap_or(true);
         HOOK_SHIFT_THROTTLE_CUT.store(self.shift_throttle_cut, Ordering::Relaxed);
         self.engine_braking = match s.get_i64("mt.engine_braking_mode") {
@@ -3323,6 +3535,7 @@ impl State {
         let _ = s.set("mt.hud", self.show_hud);
         let _ = s.set("mt.units", self.speed_units as i64);
         let _ = s.set("mt.rev_limiter", self.rev_limiter);
+        let _ = s.set("mt.free_rev_pops", self.free_rev_pops);
         let _ = s.set("mt.shift_throttle_cut", self.shift_throttle_cut);
         let _ = s.set("mt.engine_braking_mode", self.engine_braking as i64);
         let _ = s.set("mt.clutch_creep_mode", self.clutch_creep as i64);
@@ -5113,8 +5326,10 @@ fn controller_upkeep(g: &Game<'_>, now: u64) {
     let rel_seq = HOOK_REV_RELEASE_SEQ.load(Ordering::Acquire);
     if rel_seq != HOOK_REV_RELEASE_LOGGED.swap(rel_seq, Ordering::AcqRel) {
         viper::log!(
-            "manual-transmission: free-rev release #{rel_seq}: peak_rpm={}",
-            HOOK_REV_RELEASE_RPM.load(Ordering::Acquire)
+            "manual-transmission: free-rev release #{rel_seq}: peak_rpm={} engine_sound_throttle={:.2} sound_hook={}",
+            HOOK_REV_RELEASE_RPM.load(Ordering::Acquire),
+            HOOK_REV_RELEASE_AUDIO.load(Ordering::Acquire) as f32 / 100.0,
+            AUDIO_HOOK_INSTALLED.load(Ordering::Acquire)
         );
     }
     let checked = PS_NAMES_CHECKED_MS.load(Ordering::Relaxed);
@@ -6103,6 +6318,31 @@ fn simulation_tick(g: &Game<'_>, state: &Rc<RefCell<State>>) -> Result<Flow> {
         }
     }
 
+    // v0.4.8: exhaust backfire on a high-rev lift-off while free-revving (Neutral / clutch in).
+    {
+        let free_rev_now = decoupled
+            && st.free_rev_pops
+            && !st.stalled
+            && HOOK_MODE.load(Ordering::Acquire) == HOOK_MODE_DISENGAGED
+            && HOOK_FREE_REV_ACTIVE.load(Ordering::Acquire);
+        let rev_ratio = st.rpm_ratio;
+        let (mut armed, mut last_pop) = (st.pop_armed, st.last_pop_ms);
+        let pop = lift_off_pop_step(&mut armed, &mut last_pop, now, free_rev_now, throttle_in, rev_ratio);
+        st.pop_armed = armed;
+        st.last_pop_ms = last_pop;
+        if pop {
+            let fired = trigger_exhaust_backfire(veh.address());
+            let n = POP_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+            viper::log!(
+                "manual-transmission: free-rev pop #{n}: rpm={:.0} rev_ratio={:.2} gear={} clutch={} fired={fired}",
+                st.rpm,
+                rev_ratio,
+                st.gear,
+                clutch_held as u8
+            );
+        }
+    }
+
     // Update Scaleform HUD badge & telemetry.
     let status = if now < st.grind_until {
         HUD_STATUS_GRIND
@@ -6216,6 +6456,8 @@ impl MtMenu {
                 } else {
                     "Gear for a car that wasn't left running (unstarted, after loads/cutscenes). A car left running (double-tap Y) keeps its gear"
                 }),
+            Row::toggle("Exhaust Pops in Neutral / Clutch-In", st.free_rev_pops)
+                .description("The game's exhaust backfire when you lift off the throttle at high revs while free-revving in Neutral or with the clutch in"),
         ]
     }
 
@@ -6269,6 +6511,10 @@ impl MenuHandler for MtMenu {
                     }
                     ROW_STALL_ENGINE => {
                         st.stall_engine = on;
+                    }
+                    ROW_FREE_REV_POPS => {
+                        st.free_rev_pops = on;
+                        st.pop_armed = false;
                     }
                     _ => return Ok(()),
                 },
@@ -6457,6 +6703,11 @@ fn register(m: &mut Mod) {
                 Ok(m) => m,
                 Err(e) => e,
             };
+            let sound_hook_msg = match install_audio_throttle_hook() {
+                Ok(HookStatus::Installed) => "installed",
+                Ok(HookStatus::AlreadyPatched) => "already_patched",
+                Err(e) => e,
+            };
             ensure_launcher_keybindings_seeded();
             {
                 let mut st = s.borrow_mut();
@@ -6472,10 +6723,12 @@ fn register(m: &mut Mod) {
                 });
             }
             viper::log!(
-                "manual-transmission v{}: gearbox hooked={}, ctrl_hook={} (trans_ok={}, eng_ok={}, ctrl_ok={}, lg_ok={})",
+                "manual-transmission v{}: gearbox hooked={}, ctrl_hook={}, sound_hook={}, backfire_ok={} (trans_ok={}, eng_ok={}, ctrl_ok={}, lg_ok={})",
                 MOD_VERSION,
                 hook_msg,
                 ctrl_hook_msg,
+                sound_hook_msg,
+                exhaust_event_verified(),
                 transmission_verified(),
                 engine_comp_verified(),
                 vehicle_control_verified(),
@@ -6504,6 +6757,7 @@ fn register(m: &mut Mod) {
             st.reset_vehicle_state();
             uninstall_control_hook();
             uninstall_gearbox_hook();
+            uninstall_audio_throttle_hook();
             HOOK_HUD_VISIBLE.store(false, Ordering::Release);
             with_hud_movie_blocking(|slot| {
                 if let Some(mut mv) = slot.take() {
@@ -8087,5 +8341,54 @@ mod tests {
         assert!((game_throttle_value(ctx_only) - 0.4).abs() < 1e-6);
         assert_eq!(game_throttle_value(|_| 0.0), 0.0);
         assert_eq!(game_throttle_value(|_| 3.0), 1.0);
+    }
+
+    /// v0.4.8: the engine sound hears the driver's free-rev throttle, never less than the game's.
+    #[test]
+    fn engine_sound_throttle_takes_free_rev_value() {
+        assert_eq!(audio_free_rev_throttle(0.0, 0.8), 0.8);
+        assert_eq!(audio_free_rev_throttle(0.3, 0.0), 0.3);
+        assert_eq!(audio_free_rev_throttle(0.0, 1.7), 1.0);
+        assert_eq!(audio_free_rev_throttle(f32::NAN, f32::NAN), 0.0);
+        assert_eq!(audio_free_rev_throttle(0.0, -0.5), 0.0);
+    }
+
+    /// v0.4.8: one pop per high-rev lift-off, none on a low-rev lift-off or outside free-rev,
+    /// and a cooldown between pops.
+    #[test]
+    fn lift_off_pop_fires_once_on_high_rev_lift() {
+        let (mut armed, mut last) = (false, 0u64);
+        // Rev up: arms, no pop yet.
+        assert!(!lift_off_pop_step(&mut armed, &mut last, 1000, true, 1.0, 0.8));
+        assert!(armed);
+        // Partial lift above the lift threshold: still armed, no pop.
+        assert!(!lift_off_pop_step(&mut armed, &mut last, 1050, true, 0.3, 0.8));
+        assert!(armed);
+        // Lift-off at high revs: one pop.
+        assert!(lift_off_pop_step(&mut armed, &mut last, 1100, true, 0.0, 0.75));
+        assert!(!armed);
+        assert!(!lift_off_pop_step(&mut armed, &mut last, 1116, true, 0.0, 0.7));
+        // Quick re-blip within the cooldown: arms but does not pop.
+        assert!(!lift_off_pop_step(&mut armed, &mut last, 1300, true, 1.0, 0.8));
+        assert!(!lift_off_pop_step(&mut armed, &mut last, 1400, true, 0.0, 0.8));
+        // After the cooldown it pops again.
+        assert!(!lift_off_pop_step(&mut armed, &mut last, 2100, true, 1.0, 0.9));
+        assert!(lift_off_pop_step(&mut armed, &mut last, 2200, true, 0.0, 0.9));
+    }
+
+    #[test]
+    fn lift_off_pop_needs_revs_and_free_rev() {
+        let (mut armed, mut last) = (false, 0u64);
+        // Low revs: never arms.
+        assert!(!lift_off_pop_step(&mut armed, &mut last, 1000, true, 1.0, 0.2));
+        assert!(!lift_off_pop_step(&mut armed, &mut last, 1100, true, 0.0, 0.2));
+        // Armed, then the revs fell before the lift: no pop.
+        assert!(!lift_off_pop_step(&mut armed, &mut last, 1200, true, 1.0, 0.8));
+        assert!(!lift_off_pop_step(&mut armed, &mut last, 1300, true, 0.0, 0.3));
+        // Armed, then the clutch was let out (not free-revving): disarmed, no pop.
+        assert!(!lift_off_pop_step(&mut armed, &mut last, 1400, true, 1.0, 0.8));
+        assert!(!lift_off_pop_step(&mut armed, &mut last, 1450, false, 0.0, 0.8));
+        assert!(!armed);
+        assert!(!lift_off_pop_step(&mut armed, &mut last, 1500, true, 0.0, 0.8));
     }
 }

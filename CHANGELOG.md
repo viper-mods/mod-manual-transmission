@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.4.8
+
+- **Engine sound follows the free-rev in Neutral and with the clutch in.** The game's engine sound
+  reads its throttle from the car's accelerate channel, which the mod holds at 0 there so the car
+  does not creep. Only the engine sound now gets your throttle while you free-rev; the car itself
+  still sees 0 and does not creep. Nothing changes in gear.
+- **Exhaust pops on lift-off.** Lifting off the throttle at high revs (about half the rev range or
+  more) while free-revving in Neutral or with the clutch in plays the game's own exhaust backfire,
+  at most about once a second. Menu toggle: "Exhaust Pops in Neutral / Clutch-In" (on by default).
+- Log: the `free-rev release` line also shows the throttle the engine sound got
+  (`engine_sound_throttle=`), and each pop writes a `free-rev pop` line.
+
 ## v0.4.7
 
 - **L3 is no longer a controller clutch choice.** L3 reaches the mod only as the horn action, which
