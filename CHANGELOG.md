@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.4.9
+
+- **Roll coal in Neutral and with the clutch in.** The game's exhaust smoke reads the throttle
+  from the car's accelerate channel, which the mod holds at 0 while you free-rev so the car does
+  not creep. Now only the exhaust smoke gets your throttle while you free-rev in Neutral or with
+  the clutch in; the car still sees 0 and does not creep. Some vehicles' smoke only fires on a
+  slipping clutch under hard throttle (a clutch-drop launch); for those the smoke is also told the
+  clutch is slipping while you rev. How much smoke, and which vehicles have it, comes from the
+  game's own vehicle effect data. Menu toggle: "Roll Coal (black smoke)" (on by default).
+- Log: the `free-rev release` line also shows the throttle the exhaust smoke got
+  (`smoke_throttle=`), how often it read it for your car (`smoke_reads=`), how often it was told
+  the clutch slips (`smoke_slip=`), and whether the smoke hook and the toggle are on.
+
 ## v0.4.8
 
 - **Engine sound follows the free-rev in Neutral and with the clutch in.** The game's engine sound

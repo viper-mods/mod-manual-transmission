@@ -164,6 +164,40 @@ const EXHAUST_EVENT_SIG: &[u8] = &[
     0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x85, 0xC9, 0x74, 0x2D, 0x8B, 0x89, 0x9C, 0x00, 0x00, 0x00,
 ];
 const JOAAT_BACKFIRE: u32 = 0x5F6B_9093;
+/// v0.4.9 roll coal. The car exhaust effects (per exhaust bone; builders `0x0039_6510`, offset id
+/// 69, and `0x0039_6900`, id 149, run from the vehicle vfx update `0x0523_0810`) read the throttle
+/// from `VehicleControl_GetThrottle`, the `KEY_THROTTLE` channel the mod holds at 0 in Neutral /
+/// clutch-in. Without the slip flag the evolution is |throttle| (the Bison's effect 69, measured
+/// headless). Effects whose data sets the slip flag (exhaust info `+0x20` / `+0x24` == 1) instead
+/// get 1.0 only while |throttle| > 0.5 AND the clutch (transmission component `+0x68`) is between
+/// 0.5 and 1.0, i.e. a slipping clutch on a hard launch.
+/// The mod redirects only these reads: the four throttle calls, and the two transmission lookups of
+/// the slip rule (they get a stand-in whose clutch is slipping). Physics never sees either.
+const EXHAUST_THROTTLE_CALL_RVAS: [u32; 4] = [0x0039_66C6, 0x0039_67FF, 0x0039_6B18, 0x0039_6BAF];
+const EXHAUST_THROTTLE_CALL_ORIG: [[u8; 5]; 4] = [
+    [0xE8, 0x95, 0xC6, 0xB2, 0x04],
+    [0xE8, 0x5C, 0xC5, 0xB2, 0x04],
+    [0xE8, 0x43, 0xC2, 0xB2, 0x04],
+    [0xE8, 0xAC, 0xC1, 0xB2, 0x04],
+];
+/// `mov ecx,<id>; call GetControl; mov rcx,rax` before each throttle call (10 bytes back).
+const EXHAUST_THROTTLE_SIGS: [[u8; 15]; 4] = [
+    [0x89, 0xE9, 0xE8, 0x4D, 0xC6, 0xB2, 0x04, 0x48, 0x89, 0xC1, 0xE8, 0x95, 0xC6, 0xB2, 0x04],
+    [0x89, 0xC6, 0xE8, 0x14, 0xC5, 0xB2, 0x04, 0x48, 0x89, 0xC1, 0xE8, 0x5C, 0xC5, 0xB2, 0x04],
+    [0x89, 0xC6, 0xE8, 0xFB, 0xC1, 0xB2, 0x04, 0x48, 0x89, 0xC1, 0xE8, 0x43, 0xC2, 0xB2, 0x04],
+    [0x89, 0xD9, 0xE8, 0x64, 0xC1, 0xB2, 0x04, 0x48, 0x89, 0xC1, 0xE8, 0xAC, 0xC1, 0xB2, 0x04],
+];
+const EXHAUST_TRANS_CALL_RVAS: [u32; 2] = [0x0039_67ED, 0x0039_6B06];
+const EXHAUST_TRANS_CALL_ORIG: [[u8; 5]; 2] = [[0xE8, 0x6E, 0x00, 0xCC, 0x04], [0xE8, 0x55, 0xFD, 0xCB, 0x04]];
+/// `mov ecx,<id>; call GetTransmission; mov ecx,<id>; mov r14,rax; call GetControl` (2 bytes back).
+const EXHAUST_TRANS_SIGS: [[u8; 13]; 2] = [
+    [0x89, 0xE9, 0xE8, 0x6E, 0x00, 0xCC, 0x04, 0x89, 0xE9, 0x49, 0x89, 0xC6, 0xE8],
+    [0x89, 0xD9, 0xE8, 0x55, 0xFD, 0xCB, 0x04, 0x89, 0xD9, 0x49, 0x89, 0xC6, 0xE8],
+];
+/// The slip rule reads only `+0x68` of the component (`CTransmission` clutch at `+0x58`); the stand-in's clutch sits in (0.5, 1.0).
+const SLIP_CLUTCH: f32 = 0.75;
+/// Roll coal needs this much free-rev throttle (the game's own slip rule uses > 0.5).
+const ROLL_COAL_MIN_THROTTLE: f32 = 0.55;
 /// Lift-off pop: armed once the throttle reached this while free-revving...
 const POP_ARM_THROTTLE: f32 = 0.5;
 /// ...fires when it drops to this...
@@ -206,10 +240,32 @@ static HOOK_CMD_THROTTLE: AtomicU32 = AtomicU32::new(0);
 static HOOK_CMD_BRAKE: AtomicU32 = AtomicU32::new(0);
 static HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
 static AUDIO_HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
+/// v0.4.9: the exhaust-effect (roll coal) redirects are in place.
+static EXHAUST_FX_HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
+/// v0.4.9: menu "Roll Coal (black smoke)".
+static ROLL_COAL_ENABLED: AtomicBool = AtomicBool::new(true);
+/// v0.4.9: stand-in transmission component for the exhaust slip rule (only `+0x68` is read).
+#[repr(C, align(16))]
+struct SlipStandIn([f32; 32]);
+static SLIP_STAND_IN: SlipStandIn = {
+    let mut a = [0.0f32; 32];
+    a[0x68 / 4] = SLIP_CLUTCH;
+    SlipStandIn(a)
+};
+/// v0.4.9: slip-rule lookups that got the stand-in during the current free-rev (for the log).
+static HOOK_EXHAUST_SLIP_READS: AtomicU32 = AtomicU32::new(0);
+/// v0.4.9: highest throttle the exhaust effect got during the current free-rev (for the log).
+static HOOK_EXHAUST_FX_THROTTLE_PEAK_BITS: AtomicU32 = AtomicU32::new(0);
+/// v0.4.9: how many times the game's exhaust effect read the player's throttle (proves it runs).
+static HOOK_EXHAUST_FX_READS: AtomicU32 = AtomicU32::new(0);
 /// Highest throttle the engine sound was given by the free-rev override since the throttle went
 /// down (f32 bits); moved to `HOOK_REV_RELEASE_AUDIO` with the `free-rev release` trace.
 static HOOK_AUDIO_THROTTLE_PEAK_BITS: AtomicU32 = AtomicU32::new(0);
 static HOOK_REV_RELEASE_AUDIO: AtomicU32 = AtomicU32::new(0);
+/// v0.4.9: exhaust effect's peak throttle (x100) and its reads of the player's car, per release.
+static HOOK_REV_RELEASE_SMOKE: AtomicU32 = AtomicU32::new(0);
+static HOOK_REV_RELEASE_SMOKE_READS: AtomicU32 = AtomicU32::new(0);
+static HOOK_REV_RELEASE_SLIP_READS: AtomicU32 = AtomicU32::new(0);
 static POP_SEQ: AtomicU32 = AtomicU32::new(0);
 static CTRL_HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
 static ORIG_SET_CHAN: AtomicUsize = AtomicUsize::new(0);
@@ -518,6 +574,7 @@ const ROW_RESET_NEUTRAL: usize = 14;
 const ROW_TRANS_MODE: usize = 15;
 const ROW_START_GEAR: usize = 16;
 const ROW_FREE_REV_POPS: usize = 17;
+const ROW_ROLL_COAL: usize = 18;
 
 // ---------------------------------------------------------------------------
 // Low-level verified memory & physics-hook helpers
@@ -1381,10 +1438,20 @@ fn poll_controls_from_physics(now_ms: u64, mut mode: u8) -> PhysicsInputSnapshot
             if audio.is_finite() { (audio.clamp(0.0, 1.0) * 100.0) as u32 } else { 0 },
             Ordering::Release,
         );
+        let smoke = f32::from_bits(HOOK_EXHAUST_FX_THROTTLE_PEAK_BITS.swap(0, Ordering::Relaxed));
+        HOOK_REV_RELEASE_SMOKE.store(
+            if smoke.is_finite() { (smoke.clamp(0.0, 1.0) * 100.0) as u32 } else { 0 },
+            Ordering::Release,
+        );
+        HOOK_REV_RELEASE_SMOKE_READS.store(HOOK_EXHAUST_FX_READS.swap(0, Ordering::Relaxed), Ordering::Release);
+        HOOK_REV_RELEASE_SLIP_READS.store(HOOK_EXHAUST_SLIP_READS.swap(0, Ordering::Relaxed), Ordering::Release);
         HOOK_REV_RELEASE_SEQ.fetch_add(1, Ordering::AcqRel);
     }
     if revving && !was_revving {
         HOOK_REV_PEAK_OMEGA_BITS.store(0, Ordering::Relaxed);
+        HOOK_EXHAUST_FX_THROTTLE_PEAK_BITS.store(0, Ordering::Relaxed);
+        HOOK_EXHAUST_FX_READS.store(0, Ordering::Relaxed);
+        HOOK_EXHAUST_SLIP_READS.store(0, Ordering::Relaxed);
         let bits = rev_trace_bits(
             rt_vals,
             pad_rt,
@@ -2170,6 +2237,54 @@ extern "C" fn hooked_audio_throttle(ctrl: usize) -> f32 {
     t
 }
 
+/// v0.4.9: roll coal applies to this control: the player's car, free-revving, toggle on.
+fn roll_coal_active(ctrl: usize) -> bool {
+    ctrl != 0
+        && ctrl == TARGET_CTRL_PTR.load(Ordering::Acquire)
+        && ROLL_COAL_ENABLED.load(Ordering::Relaxed)
+        && HOOK_MODE.load(Ordering::Acquire) == HOOK_MODE_DISENGAGED
+        && HOOK_FREE_REV_ACTIVE.load(Ordering::Acquire)
+}
+
+/// v0.4.9: the exhaust effects' throttle (roll coal). Same rule as the engine sound: while
+/// free-revving the player's car the effects get the driver's throttle, otherwise exactly what the
+/// game would read.
+extern "C" fn hooked_exhaust_fx_throttle(ctrl: usize) -> f32 {
+    // SAFETY: `GET_THROTTLE_SIG` verified before the call sites were redirected.
+    let orig: extern "C" fn(usize) -> f32 = unsafe { core::mem::transmute(game_addr(GET_THROTTLE_RVA)) };
+    let real = orig(ctrl);
+    if ctrl != 0 && ctrl == TARGET_CTRL_PTR.load(Ordering::Acquire) {
+        HOOK_EXHAUST_FX_READS.fetch_add(1, Ordering::Relaxed);
+    }
+    if !roll_coal_active(ctrl) {
+        return real;
+    }
+    let t = audio_free_rev_throttle(real, f32::from_bits(HOOK_FREE_REV_THROTTLE_BITS.load(Ordering::Relaxed)));
+    if t > 0.0 {
+        HOOK_EXHAUST_FX_THROTTLE_PEAK_BITS.fetch_max(t.to_bits(), Ordering::Relaxed);
+    }
+    t
+}
+
+/// v0.4.9: the slip rule's transmission lookup. While roll coal applies and the free-rev throttle
+/// is high, the stand-in (clutch slipping) so diesel smoke fires as on a hard launch; otherwise
+/// the game's own component.
+extern "C" fn hooked_exhaust_trans_lookup(id: u32) -> usize {
+    // SAFETY: the call-site signatures (`EXHAUST_TRANS_SIGS`) were verified before redirecting;
+    // they encode both targets.
+    let get_trans: extern "C" fn(u32) -> usize = unsafe { core::mem::transmute(game_addr(GET_TRANS_COMP_RVA)) };
+    let get_ctrl: extern "C" fn(u32) -> usize = unsafe { core::mem::transmute(game_addr(GET_CTRL_RVA)) };
+    let real = get_trans(id);
+    if real != 0
+        && roll_coal_active(get_ctrl(id))
+        && f32::from_bits(HOOK_FREE_REV_THROTTLE_BITS.load(Ordering::Relaxed)) >= ROLL_COAL_MIN_THROTTLE
+    {
+        HOOK_EXHAUST_SLIP_READS.fetch_add(1, Ordering::Relaxed);
+        return &SLIP_STAND_IN as *const SlipStandIn as usize;
+    }
+    real
+}
+
 /// Pure: what the engine sound hears while free-revving: the game's value or the driver's
 /// free-rev throttle, whichever is higher.
 fn audio_free_rev_throttle(game: f32, free_rev: f32) -> f32 {
@@ -2188,6 +2303,92 @@ fn audio_verified() -> bool {
                 && sig_matches(AUDIO_SNAPSHOT_SIG_RVA, AUDIO_SNAPSHOT_SIG);
             STATE.store(if ok { 1 } else { 2 }, Ordering::Relaxed);
             ok
+        }
+    }
+}
+
+fn exhaust_fx_verified() -> bool {
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    match STATE.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            let ok = sig_matches(GET_THROTTLE_RVA, GET_THROTTLE_SIG)
+                && EXHAUST_THROTTLE_CALL_RVAS
+                    .iter()
+                    .zip(EXHAUST_THROTTLE_SIGS.iter())
+                    .all(|(rva, sig)| sig_matches(rva - 10, sig))
+                && EXHAUST_TRANS_CALL_RVAS
+                    .iter()
+                    .zip(EXHAUST_TRANS_SIGS.iter())
+                    .all(|(rva, sig)| sig_matches(rva - 2, sig));
+            STATE.store(if ok { 1 } else { 2 }, Ordering::Relaxed);
+            ok
+        }
+    }
+}
+
+fn install_exhaust_fx_hook() -> core::result::Result<HookStatus, &'static str> {
+    if EXHAUST_FX_HOOK_INSTALLED.load(Ordering::Acquire) {
+        return Ok(HookStatus::AlreadyPatched);
+    }
+    if !exhaust_fx_verified() {
+        return Err("exhaust effect signatures did not match GTA VI 1.0.2.1");
+    }
+    let base = hooks::game_base();
+    let size = hooks::game_size();
+    if base == 0 || size == 0 {
+        return Err("game image base unavailable");
+    }
+    let t = EXHAUST_THROTTLE_CALL_RVAS.map(|rva| CallSite {
+        call_rva: rva,
+        original_rva: GET_THROTTLE_RVA,
+        replacement: hooked_exhaust_fx_throttle as *const c_void,
+    });
+    let c = EXHAUST_TRANS_CALL_RVAS.map(|rva| CallSite {
+        call_rva: rva,
+        original_rva: GET_TRANS_COMP_RVA,
+        replacement: hooked_exhaust_trans_lookup as *const c_void,
+    });
+    let sites = [t[0], t[1], t[2], t[3], c[0], c[1]];
+    // SAFETY: every site verified (`exhaust_fx_verified`); `redirect_with_tail_jumps` checks each
+    // stock 5-byte call again before patching any of them.
+    match unsafe { hooks::redirect_with_tail_jumps(base, size, &sites, &[]) } {
+        Ok(HookStatus::Installed) => {
+            EXHAUST_FX_HOOK_INSTALLED.store(true, Ordering::Release);
+            Ok(HookStatus::Installed)
+        }
+        // Another mod already redirected the exhaust throttle: leave it alone.
+        Ok(HookStatus::AlreadyPatched) => Ok(HookStatus::AlreadyPatched),
+        Err(_) => Err("redirect_with_tail_jumps failed at 0x0039_66C6"),
+    }
+}
+
+fn uninstall_exhaust_fx_hook() {
+    if !EXHAUST_FX_HOOK_INSTALLED.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let base = hooks::game_base();
+    let size = hooks::game_size();
+    if base == 0 || size == 0 {
+        return;
+    }
+    let sites = EXHAUST_THROTTLE_CALL_RVAS
+        .iter()
+        .zip(EXHAUST_THROTTLE_CALL_ORIG.iter())
+        .chain(EXHAUST_TRANS_CALL_RVAS.iter().zip(EXHAUST_TRANS_CALL_ORIG.iter()));
+    for (rva, orig) in sites {
+        let site_addr = base + *rva as usize;
+        if !readable(site_addr, 5) {
+            continue;
+        }
+        // SAFETY: restoring the exact original call at a verified exhaust-effect call site.
+        unsafe {
+            let mut live = [0u8; 5];
+            core::ptr::copy_nonoverlapping(site_addr as *const u8, live.as_mut_ptr(), 5);
+            if live != *orig && live[0] == 0xE8 {
+                let _ = hooks::patch_bytes(base, size, *rva, orig, &live, false);
+            }
         }
     }
 }
@@ -3315,6 +3516,8 @@ struct State {
     rev_limiter: bool,
     /// v0.4.8: exhaust backfire on a high-rev lift-off in Neutral / clutch-in.
     free_rev_pops: bool,
+    /// v0.4.9: the game's engine smoke follows the free-rev throttle.
+    roll_coal: bool,
     pop_armed: bool,
     last_pop_ms: u64,
     shift_throttle_cut: bool,
@@ -3410,6 +3613,7 @@ impl State {
             speed_units: SpeedUnits::Mph,
             rev_limiter: true,
             free_rev_pops: true,
+            roll_coal: true,
             pop_armed: false,
             last_pop_ms: 0,
             shift_throttle_cut: true,
@@ -3493,6 +3697,8 @@ impl State {
         HOOK_HUD_SPEED_UNITS.store(self.speed_units as u8, Ordering::Relaxed);
         self.rev_limiter = s.get_bool("mt.rev_limiter").unwrap_or(true);
         self.free_rev_pops = s.get_bool("mt.free_rev_pops").unwrap_or(true);
+        self.roll_coal = s.get_bool("mt.roll_coal").unwrap_or(true);
+        ROLL_COAL_ENABLED.store(self.roll_coal, Ordering::Relaxed);
         self.shift_throttle_cut = s.get_bool("mt.shift_throttle_cut").unwrap_or(true);
         HOOK_SHIFT_THROTTLE_CUT.store(self.shift_throttle_cut, Ordering::Relaxed);
         self.engine_braking = match s.get_i64("mt.engine_braking_mode") {
@@ -3536,6 +3742,7 @@ impl State {
         let _ = s.set("mt.units", self.speed_units as i64);
         let _ = s.set("mt.rev_limiter", self.rev_limiter);
         let _ = s.set("mt.free_rev_pops", self.free_rev_pops);
+        let _ = s.set("mt.roll_coal", self.roll_coal);
         let _ = s.set("mt.shift_throttle_cut", self.shift_throttle_cut);
         let _ = s.set("mt.engine_braking_mode", self.engine_braking as i64);
         let _ = s.set("mt.clutch_creep_mode", self.clutch_creep as i64);
@@ -5326,10 +5533,15 @@ fn controller_upkeep(g: &Game<'_>, now: u64) {
     let rel_seq = HOOK_REV_RELEASE_SEQ.load(Ordering::Acquire);
     if rel_seq != HOOK_REV_RELEASE_LOGGED.swap(rel_seq, Ordering::AcqRel) {
         viper::log!(
-            "manual-transmission: free-rev release #{rel_seq}: peak_rpm={} engine_sound_throttle={:.2} sound_hook={}",
+            "manual-transmission: free-rev release #{rel_seq}: peak_rpm={} engine_sound_throttle={:.2} sound_hook={} smoke_throttle={:.2} smoke_reads={} smoke_slip={} smoke_hook={} roll_coal={}",
             HOOK_REV_RELEASE_RPM.load(Ordering::Acquire),
             HOOK_REV_RELEASE_AUDIO.load(Ordering::Acquire) as f32 / 100.0,
-            AUDIO_HOOK_INSTALLED.load(Ordering::Acquire)
+            AUDIO_HOOK_INSTALLED.load(Ordering::Acquire),
+            HOOK_REV_RELEASE_SMOKE.load(Ordering::Acquire) as f32 / 100.0,
+            HOOK_REV_RELEASE_SMOKE_READS.load(Ordering::Acquire),
+            HOOK_REV_RELEASE_SLIP_READS.load(Ordering::Acquire),
+            EXHAUST_FX_HOOK_INSTALLED.load(Ordering::Acquire),
+            ROLL_COAL_ENABLED.load(Ordering::Relaxed)
         );
     }
     let checked = PS_NAMES_CHECKED_MS.load(Ordering::Relaxed);
@@ -6458,6 +6670,8 @@ impl MtMenu {
                 }),
             Row::toggle("Exhaust Pops in Neutral / Clutch-In", st.free_rev_pops)
                 .description("The game's exhaust backfire when you lift off the throttle at high revs while free-revving in Neutral or with the clutch in"),
+            Row::toggle("Roll Coal (black smoke)", st.roll_coal)
+                .description("The game's exhaust smoke follows your throttle while free-revving in Neutral or with the clutch in (the car still does not creep). How much smoke, and which vehicles have it, comes from the game's vehicle effect data"),
         ]
     }
 
@@ -6515,6 +6729,10 @@ impl MenuHandler for MtMenu {
                     ROW_FREE_REV_POPS => {
                         st.free_rev_pops = on;
                         st.pop_armed = false;
+                    }
+                    ROW_ROLL_COAL => {
+                        st.roll_coal = on;
+                        ROLL_COAL_ENABLED.store(on, Ordering::Relaxed);
                     }
                     _ => return Ok(()),
                 },
@@ -6708,6 +6926,11 @@ fn register(m: &mut Mod) {
                 Ok(HookStatus::AlreadyPatched) => "already_patched",
                 Err(e) => e,
             };
+            let smoke_hook_msg = match install_exhaust_fx_hook() {
+                Ok(HookStatus::Installed) => "installed",
+                Ok(HookStatus::AlreadyPatched) => "already_patched",
+                Err(e) => e,
+            };
             ensure_launcher_keybindings_seeded();
             {
                 let mut st = s.borrow_mut();
@@ -6723,11 +6946,12 @@ fn register(m: &mut Mod) {
                 });
             }
             viper::log!(
-                "manual-transmission v{}: gearbox hooked={}, ctrl_hook={}, sound_hook={}, backfire_ok={} (trans_ok={}, eng_ok={}, ctrl_ok={}, lg_ok={})",
+                "manual-transmission v{}: gearbox hooked={}, ctrl_hook={}, sound_hook={}, smoke_hook={}, backfire_ok={} (trans_ok={}, eng_ok={}, ctrl_ok={}, lg_ok={})",
                 MOD_VERSION,
                 hook_msg,
                 ctrl_hook_msg,
                 sound_hook_msg,
+                smoke_hook_msg,
                 exhaust_event_verified(),
                 transmission_verified(),
                 engine_comp_verified(),
@@ -6758,6 +6982,7 @@ fn register(m: &mut Mod) {
             uninstall_control_hook();
             uninstall_gearbox_hook();
             uninstall_audio_throttle_hook();
+            uninstall_exhaust_fx_hook();
             HOOK_HUD_VISIBLE.store(false, Ordering::Release);
             with_hud_movie_blocking(|slot| {
                 if let Some(mut mv) = slot.take() {

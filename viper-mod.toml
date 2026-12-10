@@ -2,6 +2,6 @@
 id = "manual-transmission"
 dll = "viper_manual_transmission.dll"
 name = "Manual Transmission"
-description = "Full manual transmission for GTA VI: real gearbox hooks for R/N/1-8 manual shifting, downshift RPM blips, free-revving Neutral with engine sound and exhaust pops, auto or manual clutch with stall simulation (hold L1/LB or R1/RB on a controller), controller presets, an optional automatic P/R/N/D/2/1 mode, and a gear & RPM HUD."
+description = "Full manual transmission for GTA VI: real gearbox hooks for R/N/1-8 manual shifting, downshift RPM blips, free-revving Neutral with engine sound, exhaust pops and roll coal (the game's black engine smoke), auto or manual clutch with stall simulation (hold L1/LB or R1/RB on a controller), controller presets, an optional automatic P/R/N/D/2/1 mode, and a gear & RPM HUD."
 license = "GPL-3.0-or-later"
 abi = 2
