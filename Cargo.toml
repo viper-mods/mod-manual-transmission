@@ -1,7 +1,7 @@
 [package]
 name = "viper-manual-transmission"
 description = "Manual Transmission: hooks directly into GTA VI's real gearbox (CTransmission & CEngine) for true R/N/1-8 manual shifting, genuine downshift RPM blips, free-revving Neutral with engine sound and exhaust pops, Auto/Manual clutch with stall simulation (hold L1/LB or R1/RB on a controller), controller presets, an optional automatic P/R/N/D/2/1 mode, a Scaleform Gear & RPM HUD, and a grouped menu that works with a controller."
-version = "0.4.11"
+version = "0.4.12"
 edition = "2021"
 license = "GPL-3.0-or-later"
 publish = false
@@ -13,8 +13,8 @@ name = "viper_manual_transmission"
 crate-type = ["cdylib"]
 
 [dependencies]
-viper = { git = "https://github.com/viper-community/viper", rev = "aa18256e3c71914611f2b8a10b905bcfebcb8126" }
-viper-rt = { git = "https://github.com/viper-community/viper", rev = "aa18256e3c71914611f2b8a10b905bcfebcb8126" }
+viper = { git = "https://github.com/viper-community/viper", rev = "8cfe83472c67231f80a38e94bcbb9b7a6249a27e" }
+viper-rt = { git = "https://github.com/viper-community/viper", rev = "8cfe83472c67231f80a38e94bcbb9b7a6249a27e" }
 
 [profile.dev]
 panic = "abort"

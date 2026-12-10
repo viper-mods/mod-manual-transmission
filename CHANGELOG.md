@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.4.12
+
+- **The controller menu works with a native DualSense** (also under LARP, with no DS4Windows):
+  L3 + R3 opens the menu and the D-pad / Cross / Circle / L1 / R1 move through it. The menu now
+  reads the pad from the game itself, whatever way the runtime hands it the controller.
+- **Backing out of the menu with the keyboard no longer punches.** Keys and buttons that work the
+  menu (arrows, Enter, Esc, Backspace, the menu key, D-pad, A / Cross, B / Circle) keep the game's
+  controls blocked until you let go of them, so the press that closes the menu never reaches the
+  game as a punch or the pause menu.
+- The mod's log gets one `pad sources:` line each time the menu opens (what each controller source
+  reads), to send along with a controller problem. Built on VIper 8cfe8347.
+
 ## v0.4.11
 
 - **Menu grouped into sub-menus.** The main page has the Manual Transmission switch and six groups:
