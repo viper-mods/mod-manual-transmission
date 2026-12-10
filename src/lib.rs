@@ -185,6 +185,21 @@ static HOOK_AIM_INTENT: AtomicBool = AtomicBool::new(false);
 /// v0.4.1: the clutch press currently held started (or ran into) an armed moment: it is ignored
 /// until every clutch input is released.
 static HOOK_CLUTCH_PRESS_IGNORED: AtomicBool = AtomicBool::new(false);
+/// v0.4.2: name controller buttons the PlayStation way (DualSense Options / PlayStation prompts
+/// mod is running), refreshed every [`PS_NAMES_CHECK_MS`] on the home thread.
+static PS_NAMES: AtomicBool = AtomicBool::new(false);
+/// v0.4.2 clutch-press trace: bumped by the 60 Hz poller on every new clutch press, with the
+/// sources and armed signals of that press in [`HOOK_CLUTCH_TRACE_BITS`]; logged on the home thread.
+static HOOK_CLUTCH_TRACE_SEQ: AtomicU32 = AtomicU32::new(0);
+static HOOK_CLUTCH_TRACE_BITS: AtomicU32 = AtomicU32::new(0);
+static HOOK_CLUTCH_TRACE_PREV_DOWN: AtomicBool = AtomicBool::new(false);
+static HOOK_CLUTCH_TRACE_LOGGED: AtomicU32 = AtomicU32::new(0);
+static PS_NAMES_CHECKED_MS: AtomicU64 = AtomicU64::new(0);
+/// How often the running mods are checked for a PlayStation controller mod.
+const PS_NAMES_CHECK_MS: u64 = 2000;
+/// Bus names of the mods that mean a PlayStation controller (DualSense Options, and the older
+/// PlayStation Button Prompts it absorbed).
+const PS_CONTROLLER_MODS: [&str; 2] = ["viper-dualsense-options", "viper-ps-button-prompts"];
 /// Automatic transmission mode active (selector P/R/N/D/2/1 instead of manual gears).
 static HOOK_AUTO_MODE: AtomicBool = AtomicBool::new(false);
 /// Automatic selector position (`AutoSel as u8`) for the 60 Hz HUD push.
@@ -317,6 +332,7 @@ const CTRL_RELOAD: Control = Control::named("INPUT_RELOAD");
 const CTRL_VEH_EXIT: Control = Control::named("INPUT_VEH_EXIT");
 const CTRL_VEH_RADIO_WHEEL: Control = Control::named("INPUT_VEH_RADIO_WHEEL");
 const CTRL_VEH_AIM: Control = Control::named("INPUT_VEH_AIM");
+const CTRL_VEH_PASSENGER_AIM: Control = Control::named("INPUT_VEH_PASSENGER_AIM");
 const CTRL_VEH_ATTACK: Control = Control::named("INPUT_VEH_ATTACK");
 const CTRL_VEH_ATTACK2: Control = Control::named("INPUT_VEH_ATTACK2");
 const CTRL_VEH_GUN_TRIGGER: Control = Control::named("INPUT_VEH_GUN_TRIGGER");
@@ -1024,15 +1040,21 @@ fn poll_controls_from_physics(now_ms: u64, mut mode: u8) -> PhysicsInputSnapshot
     } else {
         ControllerClutch::from_i64(HOOK_CTRL_CLUTCH.load(Ordering::Relaxed) as i64)
     };
-    let aim_intent = auto_clutch_armed
-        && aim_counts_as_armed(cfg_preset, cfg_clutch)
-        && ctrl_active_raw(CTRL_VEH_AIM);
+    // v0.4.2: L1/LB aim read from every source (both in-vehicle aim actions, the frontend L1
+    // action and the raw pad), so a native DualSense without the Keyboard & Mouse mod counts too.
+    let kb = read_game_keyboard();
+    let pad_state = pad::read_game_pad(now_ms);
+    let aim_held = aim_counts_as_armed(cfg_preset, cfg_clutch)
+        && aim_input_held(
+            ctrl_active_raw(CTRL_VEH_AIM),
+            ctrl_active_raw(CTRL_VEH_PASSENGER_AIM),
+            ctrl_active_raw(CTRL_FRONTEND_LB),
+            pad_state.buttons,
+        );
+    let aim_intent = auto_clutch_armed && aim_held;
     HOOK_AIM_INTENT.store(aim_intent, Ordering::Release);
     let driver_armed = driver_armed || aim_intent;
     let armed_override = is_armed_auto_clutch_override(auto_clutch_armed, driver_armed);
-
-    let kb = read_game_keyboard();
-    let pad_state = pad::read_game_pad(now_ms);
     let pad_lt = pad_state.left_trigger as f32 / 255.0;
     let pad_rt = pad_state.right_trigger as f32 / 255.0;
 
@@ -1123,6 +1145,24 @@ fn poll_controls_from_physics(now_ms: u64, mut mode: u8) -> PhysicsInputSnapshot
         &mut press_ignored,
     );
     HOOK_CLUTCH_PRESS_IGNORED.store(press_ignored, Ordering::Release);
+    if raw_any_clutch && !HOOK_CLUTCH_TRACE_PREV_DOWN.load(Ordering::Relaxed) {
+        let bits = clutch_trace_bits(&[
+            (pad_state.buttons & clutch_pad_bit(cfg_clutch)) != 0,
+            game_clutch,
+            ctrl_active_raw(CTRL_VEH_HANDBRAKE),
+            ctrl_active_raw(CTRL_VEH_ATTACK),
+            aim_held,
+            HOOK_DRIVER_ARMED.load(Ordering::Acquire),
+            now_ms < HOOK_ARMED_UNTIL_MS.load(Ordering::Acquire),
+            armed_override,
+            clutch_allowed,
+            auto_clutch_armed,
+            bound_clutch_down || (configured_mode == ClutchMode::Manual && shift_down),
+        ]);
+        HOOK_CLUTCH_TRACE_BITS.store(bits, Ordering::Release);
+        HOOK_CLUTCH_TRACE_SEQ.fetch_add(1, Ordering::AcqRel);
+    }
+    HOOK_CLUTCH_TRACE_PREV_DOWN.store(raw_any_clutch, Ordering::Relaxed);
     let ctrl_clutch_down = clutch_allowed && !armed_override && raw_ctrl_clutch_down;
     HOOK_CTRL_CLUTCH_HELD.store(ctrl_clutch_down, Ordering::Release);
 
@@ -2467,12 +2507,15 @@ impl ControllerPreset {
             Self::DpadUpDown => Self::Off,
         }
     }
-    fn label(self) -> &'static str {
-        match self {
-            Self::Off => "Off (Key Bindings Only)",
-            Self::CircleSquare => "Circle/B (Up) · Square/X (Down)",
-            Self::LbRb => "LB / RB",
-            Self::DpadUpDown => "D-Pad Up / Down",
+    /// v0.4.2: PlayStation names with a PlayStation controller mod running, Xbox names otherwise.
+    fn label(self, ps: bool) -> &'static str {
+        match (self, ps) {
+            (Self::Off, _) => "Off (Key Bindings Only)",
+            (Self::CircleSquare, true) => "Circle (Up) · Square (Down)",
+            (Self::CircleSquare, false) => "B (Up) · X (Down)",
+            (Self::LbRb, true) => "L1 / R1",
+            (Self::LbRb, false) => "LB / RB",
+            (Self::DpadUpDown, _) => "D-Pad Up / Down",
         }
     }
 }
@@ -2502,12 +2545,16 @@ impl ControllerClutch {
             Self::L3 => Self::Off,
         }
     }
-    fn label(self) -> &'static str {
-        match self {
-            Self::Off => "Off",
-            Self::LbL1 => "LB / L1 (Hold)",
-            Self::RbR1 => "RB / R1 (Hold)",
-            Self::L3 => "L3 / LS (Hold)",
+    /// v0.4.2: PlayStation names with a PlayStation controller mod running, Xbox names otherwise.
+    fn label(self, ps: bool) -> &'static str {
+        match (self, ps) {
+            (Self::Off, _) => "Off",
+            (Self::LbL1, true) => "L1 (Hold)",
+            (Self::LbL1, false) => "LB (Hold)",
+            (Self::RbR1, true) => "R1 (Hold)",
+            (Self::RbR1, false) => "RB (Hold)",
+            (Self::L3, true) => "L3 (Hold)",
+            (Self::L3, false) => "LS (Hold)",
         }
     }
 }
@@ -3658,10 +3705,7 @@ fn try_shift(g: &Game<'_>, state: &Rc<RefCell<State>>, delta: i8) {
     // While armed with `auto_clutch_armed` enabled, temporarily act as Auto Clutch and ignore
     // manual clutch inputs so drive-by shooting never disengages the drivetrain or grinds gears.
     // v0.4.1: effective armed state (weapon seen within `ARMED_GRACE_MS`, or drive-by aim held).
-    let driver_armed = note_driver_armed(
-        now,
-        me.weapon_in_hand().ok().flatten().is_some() || me.is_armed().unwrap_or(false),
-    );
+    let driver_armed = note_driver_armed(now, game_says_armed(g, &me));
     let armed_override = is_armed_auto_clutch_override(st.auto_clutch_armed, driver_armed);
     let eff_clutch_mode = effective_clutch_mode(st.clutch_mode, st.auto_clutch_armed, driver_armed);
     let pad_state = pad::read_game_pad(now);
@@ -3878,6 +3922,53 @@ fn step_armed_clutch_gate(armed_override: bool, raw_clutch_down: bool, ignored: 
 /// Not when LB/L1 is itself the clutch or the shift-down button (aim and clutch would be one press).
 fn aim_counts_as_armed(preset: ControllerPreset, clutch: ControllerClutch) -> bool {
     clutch != ControllerClutch::LbL1 && preset != ControllerPreset::LbRb
+}
+
+/// v0.4.2 pure: L1/LB aim is held on any source. A native DualSense reaches the mod only through
+/// the game's actions unless another mod publishes its raw buttons, so every action is checked.
+fn aim_input_held(veh_aim: bool, passenger_aim: bool, frontend_lb: bool, pad_buttons: u16) -> bool {
+    veh_aim || passenger_aim || frontend_lb || (pad_buttons & XINPUT_LB) != 0
+}
+
+/// v0.4.2: the home thread's armed check. A weapon in hand, `IS_PED_ARMED`, or the aim camera
+/// (drive-by aim), since in a vehicle the weapon is only in hand once the drive-by starts.
+fn game_says_armed(g: &Game<'_>, me: &viper::Player<'_>) -> bool {
+    me.weapon_in_hand().ok().flatten().is_some() || me.is_armed().unwrap_or(false) || g.is_aiming()
+}
+
+/// Raw pad bit of the configured clutch button (0 for `Off`).
+fn clutch_pad_bit(clutch: ControllerClutch) -> u16 {
+    match clutch {
+        ControllerClutch::Off => 0,
+        ControllerClutch::LbL1 => XINPUT_LB,
+        ControllerClutch::RbR1 => XINPUT_RB,
+        ControllerClutch::L3 => XINPUT_LEFT_THUMB,
+    }
+}
+
+/// Names of the clutch-press trace bits, in [`clutch_trace_bits`] order.
+const CLUTCH_TRACE_NAMES: [&str; 11] = [
+    "pad", "frontend", "handbrake", "veh_attack", "aim", "game_armed", "armed_grace", "armed",
+    "allowed", "auto_clutch_armed", "key",
+];
+
+/// v0.4.2 pure: packs the trace flags (bit `i` = `flags[i]`).
+fn clutch_trace_bits(flags: &[bool]) -> u32 {
+    flags.iter().enumerate().fold(0, |acc, (i, &f)| acc | ((f as u32) << i))
+}
+
+/// v0.4.2 pure: `"pad=1 frontend=0 ..."` for the log.
+fn clutch_trace_line(bits: u32) -> String {
+    let mut out = String::new();
+    for (i, name) in CLUTCH_TRACE_NAMES.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        out.push_str(name);
+        out.push('=');
+        out.push(if bits & (1 << i) != 0 { '1' } else { '0' });
+    }
+    out
 }
 
 /// Resolves the active [`ClutchMode`], temporarily forcing `Auto` while armed when enabled.
@@ -4822,8 +4913,25 @@ fn compute_launch_bite_dv(
 // Core 60 Hz simulation & HUD tick
 // ---------------------------------------------------------------------------
 
+/// v0.4.2 home-thread upkeep: logs each new clutch press traced by the 60 Hz poller, and checks
+/// every [`PS_NAMES_CHECK_MS`] whether a PlayStation controller mod runs (button names).
+fn controller_upkeep(g: &Game<'_>, now: u64) {
+    let seq = HOOK_CLUTCH_TRACE_SEQ.load(Ordering::Acquire);
+    if seq != HOOK_CLUTCH_TRACE_LOGGED.swap(seq, Ordering::AcqRel) {
+        let bits = HOOK_CLUTCH_TRACE_BITS.load(Ordering::Acquire);
+        viper::log!("manual-transmission: clutch press #{seq}: {}", clutch_trace_line(bits));
+    }
+    let checked = PS_NAMES_CHECKED_MS.load(Ordering::Relaxed);
+    if checked == 0 || now.saturating_sub(checked) >= PS_NAMES_CHECK_MS {
+        PS_NAMES_CHECKED_MS.store(now.max(1), Ordering::Relaxed);
+        let ps = g.mods().iter().any(|(name, _, running)| *running && PS_CONTROLLER_MODS.contains(&name.as_str()));
+        PS_NAMES.store(ps, Ordering::Relaxed);
+    }
+}
+
 fn simulation_tick(g: &Game<'_>, state: &Rc<RefCell<State>>) -> Result<Flow> {
     let now = sys::now_ms();
+    controller_upkeep(g, now);
     let mut st = state.borrow_mut();
 
     if !st.enabled {
@@ -4884,10 +4992,7 @@ fn simulation_tick(g: &Game<'_>, state: &Rc<RefCell<State>>) -> Result<Flow> {
 
     let veh_key = (veh.address(), veh.slot());
     // v0.4.1: effective armed state (weapon seen within `ARMED_GRACE_MS`, or drive-by aim held).
-    let driver_armed = note_driver_armed(
-        now,
-        me.weapon_in_hand().ok().flatten().is_some() || me.is_armed().unwrap_or(false),
-    );
+    let driver_armed = note_driver_armed(now, game_says_armed(g, &me));
     HOOK_AUTO_CLUTCH_ARMED.store(st.auto_clutch_armed, Ordering::Relaxed);
     let armed_override = is_armed_auto_clutch_override(st.auto_clutch_armed, driver_armed);
     let auto_mode = st.is_auto();
@@ -5847,6 +5952,7 @@ struct MtMenu {
 impl MtMenu {
     fn build_rows(&self) -> Vec<Row> {
         let st = self.state.borrow();
+        let ps = PS_NAMES.load(Ordering::Relaxed);
         vec![
             Row::toggle("Manual Transmission", st.enabled)
                 .description("Master toggle for real gearbox manual shifting in ground vehicles"),
@@ -5854,7 +5960,11 @@ impl MtMenu {
                 .detail(st.clutch_mode.label())
                 .description("Auto Clutch shifts seamlessly; Manual Clutch requires Left Shift or Clutch action"),
             Row::toggle("Auto-Clutch While Armed", st.auto_clutch_armed)
-                .description("While holding a weapon: Auto Clutch, clutch input ignored, drive-by aim/fire/reload never blocked (the LB/RB shift preset pauses while armed)"),
+                .description(if ps {
+                    "While holding or aiming a weapon (L1): Auto Clutch, clutch input ignored, drive-by aim/fire/reload never blocked (the L1/R1 shift preset pauses while armed)"
+                } else {
+                    "While holding or aiming a weapon (LB): Auto Clutch, clutch input ignored, drive-by aim/fire/reload never blocked (the LB/RB shift preset pauses while armed)"
+                }),
             Row::toggle("Show Gear & RPM HUD", st.show_hud)
                 .description("Bottom-right Scaleform gear, live CEngine tachometer, and speed overlay"),
             Row::action("Speed Units")
@@ -5879,11 +5989,19 @@ impl MtMenu {
                 .detail(st.kb_preset.label())
                 .description("Switch shift keys in-game; custom per-key bindings can also be edited in VIper Launcher -> Key Bindings"),
             Row::action("Controller Shift Preset")
-                .detail(st.ctrl_preset.label())
-                .description("Controller buttons for shifting (Circle/Square suppresses short-tap cam/melee; hold >300ms still works)"),
+                .detail(st.ctrl_preset.label(ps))
+                .description(if ps {
+                    "Controller buttons for shifting (Circle/Square suppresses short-tap cam/melee; hold >300ms still works)"
+                } else {
+                    "Controller buttons for shifting (B/X suppresses short-tap cam/melee; hold >300ms still works)"
+                }),
             Row::action("Controller Clutch")
-                .detail(st.ctrl_clutch.label())
-                .description("Hold-to-clutch button on controller (LB/L1 pairs ergonomically with Circle/Square shifting)"),
+                .detail(st.ctrl_clutch.label(ps))
+                .description(if ps {
+                    "Hold-to-clutch button on controller (L1 pairs well with Circle/Square shifting)"
+                } else {
+                    "Hold-to-clutch button on controller (LB pairs well with B/X shifting)"
+                }),
             Row::action("Reset to Neutral")
                 .detail(format!("Now: {}", st.hud_gear().1))
                 .description("Immediately shift the active vehicle into Neutral (N)"),
@@ -5892,7 +6010,11 @@ impl MtMenu {
                 .description("Manual gears, or an automatic selector P R N D 2 1: shift up moves one notch toward 1, shift down toward P (P only when stopped). D shifts itself, 2 holds 1st-2nd, 1 holds 1st. Keybind: transmission_mode (End)"),
             Row::action("Starting Gear")
                 .detail(st.start_gear.label())
-                .description("Gear for a car that wasn't left running (unstarted, after loads/cutscenes). A car left running (double-tap Y / Triangle) keeps its gear"),
+                .description(if ps {
+                    "Gear for a car that wasn't left running (unstarted, after loads/cutscenes). A car left running (double-tap Triangle) keeps its gear"
+                } else {
+                    "Gear for a car that wasn't left running (unstarted, after loads/cutscenes). A car left running (double-tap Y) keeps its gear"
+                }),
         ]
     }
 
@@ -6293,6 +6415,36 @@ mod tests {
         assert!(aim_counts_as_armed(ControllerPreset::DpadUpDown, ControllerClutch::L3));
         assert!(!aim_counts_as_armed(ControllerPreset::CircleSquare, ControllerClutch::LbL1));
         assert!(!aim_counts_as_armed(ControllerPreset::LbRb, ControllerClutch::Off));
+    }
+
+    #[test]
+    fn v042_aim_held_on_any_source() {
+        assert!(!aim_input_held(false, false, false, 0));
+        assert!(aim_input_held(true, false, false, 0));
+        assert!(aim_input_held(false, true, false, 0));
+        assert!(aim_input_held(false, false, true, 0));
+        assert!(aim_input_held(false, false, false, XINPUT_LB));
+        assert!(!aim_input_held(false, false, false, XINPUT_RB));
+    }
+
+    #[test]
+    fn v042_clutch_trace_line_names_every_flag() {
+        let bits = clutch_trace_bits(&[true, false, true]);
+        assert_eq!(bits, 0b101);
+        let line = clutch_trace_line(bits);
+        assert!(line.starts_with("pad=1 frontend=0 handbrake=1 veh_attack=0"));
+        assert!(line.ends_with("key=0"));
+        assert_eq!(line.split(' ').count(), CLUTCH_TRACE_NAMES.len());
+    }
+
+    #[test]
+    fn v042_button_names_follow_controller() {
+        assert_eq!(ControllerClutch::RbR1.label(true), "R1 (Hold)");
+        assert_eq!(ControllerClutch::RbR1.label(false), "RB (Hold)");
+        assert_eq!(ControllerPreset::CircleSquare.label(true), "Circle (Up) · Square (Down)");
+        assert_eq!(ControllerPreset::LbRb.label(false), "LB / RB");
+        assert_eq!(clutch_pad_bit(ControllerClutch::RbR1), XINPUT_RB);
+        assert_eq!(clutch_pad_bit(ControllerClutch::Off), 0);
     }
 
     #[test]

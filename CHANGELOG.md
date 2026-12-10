@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.4.2
+
+- PlayStation controllers: with DualSense Options running, the menu names the controller buttons
+  the PlayStation way (Circle / Square, L1 / R1, L3, Triangle), and the Xbox way (B / X, LB / RB,
+  LS, Y) otherwise.
+- Auto-Clutch While Armed on a native DualSense: L1 drive-by aim now counts as armed from every
+  input the mod can see (both in-vehicle aim actions, the menu L1 action and the raw pad), not
+  only from the vehicle aim action, so it no longer depends on the Keyboard & Mouse mod
+  publishing the DualSense buttons. The game's aim camera also counts as armed.
+- Clutch-press trace: each clutch press writes one line to the VIper log
+  (`manual-transmission: clutch press #N: ...`) with the input that triggered it and the armed
+  state at that moment, so a report of the clutch opening while armed shows the cause.
+
 ## v0.4.1
 
 - Auto-Clutch While Armed: clutch input is now ignored completely while armed. The armed state
