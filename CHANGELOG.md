@@ -1,26 +1,8 @@
 # Changelog
 
-## v0.4.15
+## v0.4.16
 
-- **Range / Splitter (truck-style gearbox), off by default.** Turn it on under Gearbox &
-  Shifting -> Range / Splitter (Range, Splitter, or Range + Splitter).
-  - **Range:** L (keyboard) or a tap of D-pad Left (controller) switches between Low and High.
-    Low is your car's own gears; High is the same gears again, continuing past top gear, so a
-    six-speed becomes twelve. With Manual Clutch the range only changes with the clutch in or in
-    Neutral (otherwise GRIND), unless "Range Shift Without Clutch" is on. Holding D-pad Left
-    still opens the vehicle menu.
-  - **Splitter:** K or D-pad Right splits every gear into a low and a high half (the high half
-    sits halfway to the next gear). It needs no clutch.
-  - The HUD shows the range and split: `L3`, `H5`, `4+`, `H4+`. A new car starts in Low with the
-    split low. Reverse, Neutral and Automatic mode are unchanged.
-  - Keys `range` and `splitter` are in VIper -> Key Bindings. The controller buttons are in
-    Controller Buttons (Range Button / Splitter Button: D-Pad Left, Right or Down, or Off).
-  - Everything can also be set in `viper.toml` or `mods\viper_manual_transmission.toml`, and
-    edits apply within two seconds while the game runs: `[mod] mt_range_splitter = "off" |
-    "range" | "splitter" | "both"`, `mt_range_without_clutch = true`, `mt_range_pad` /
-    `mt_splitter_pad = "dpad left" | "dpad right" | "dpad down" | "off"`, `[keys] range = "L"`,
-    `splitter = "K"`.
-- With Range / Splitter off nothing changes.
+- Rolled back to the 0.4.14 code: 0.4.15 (Range / Splitter) crashed the game on the first gear shift for a tester. Range / Splitter comes back once the crash is found and fixed.
 
 ## v0.4.14
 
