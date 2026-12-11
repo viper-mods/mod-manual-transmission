@@ -238,6 +238,18 @@ class TachometerHud extends Sprite {
 		return t;
 	}
 
+	// v0.4.15: range / splitter labels ("L3", "H5", "H4+") get a smaller font so they fit the box.
+	function fitGear(gear:String) {
+		var n = gear.length;
+		var size = n <= 1 ? 62 : (n == 2 ? 46 : 34);
+		var fmt = gearText.defaultTextFormat;
+		fmt.size = size;
+		gearText.defaultTextFormat = fmt;
+		gearText.text = gear;
+		gearText.setTextFormat(fmt);
+		gearText.y = 12 + (62 - size) * 0.6;
+	}
+
 	function applyStatus(status:Int) {
 		if (status == lastStatus) return;
 		lastStatus = status;
@@ -377,7 +389,7 @@ class TachometerHud extends Sprite {
 
 	/**
 	 * Lightweight 60 Hz live update called from the physics hook:
-	 *   gear: "R", "N", "1".."8"
+	 *   gear: "R", "N", "1".."8" (v0.4.15: also "L3", "H5", "4+", "H4+")
 	 *   rpmRatio: 0.0..1.0
 	 *   rpmValue: integer RPM (e.g. 4200)
 	 *   speed: integer speed (MPH or KM/H)
@@ -390,7 +402,7 @@ class TachometerHud extends Sprite {
 
 		if (gear != lastGearStr) {
 			lastGearStr = gear;
-			gearText.text = gear;
+			fitGear(gear);
 		}
 		applyGearColor();
 
@@ -409,7 +421,7 @@ class TachometerHud extends Sprite {
 
 	/**
 	 * Full authoritative HUD readout update.
-	 *   gear: "R", "N", "1".."8"
+	 *   gear: "R", "N", "1".."8" (v0.4.15: also "L3", "H5", "4+", "H4+")
 	 *   rpmRatio: 0.0..1.0
 	 *   rpmValue: integer RPM (e.g. 4200)
 	 *   speed: integer speed (MPH or KM/H)
