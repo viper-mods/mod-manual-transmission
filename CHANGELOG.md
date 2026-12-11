@@ -27,6 +27,14 @@
     "range" | "splitter" | "both"`, `mt_range_without_clutch = true`, `mt_range_pad` /
     `mt_splitter_pad = "dpad left" | "dpad right" | "dpad down" | "off"`.
 - With Range / Splitter off the gearbox works as in 0.4.14.
+- **Fixed: Manual Transmission could switch itself off mid-session** (the gear HUD gone, the car
+  back to the game's own gearbox, and turning the mod off and on in the menu didn't bring it
+  back). The drive loop is now watched: if it stops running while the mod is on, it is restarted
+  within about two seconds, and opening the menu or switching the mod back on re-arms everything
+  (the gearbox hook, the car you sit in, the loop).
+- The log now says why a car is left to the game (a cutscene, not the driver, an electric or
+  single-speed drive, ...), when the drive loop is restarted, and when the gearbox hook stops being
+  called. Debug -> Status shows the reason too. If it still happens, the log tells us why.
 
 ## v0.4.16
 

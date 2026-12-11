@@ -261,6 +261,15 @@ static HOOK_CTRL_MODE: AtomicU8 = AtomicU8::new(CTRL_OVERRIDE_OFF);
 static HOOK_CMD_THROTTLE: AtomicU32 = AtomicU32::new(0);
 static HOOK_CMD_BRAKE: AtomicU32 = AtomicU32::new(0);
 static HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
+/// v0.4.17: when `simulation_tick` last ran (0: never). The menu and the watchdog re-arm the tick
+/// when it has gone quiet while the mod is on.
+static SIM_TICK_MS: AtomicU64 = AtomicU64::new(0);
+/// v0.4.17: when the game last called the gearbox hook (any vehicle).
+static HOOK_CALL_MS: AtomicU64 = AtomicU64::new(0);
+/// How long the drive tick may go without running before it is re-armed.
+const TICK_STALE_MS: u64 = 2_000;
+/// How long the gearbox hook may go uncalled while the player drives a car the mod controls.
+const HOOK_STALE_MS: u64 = 3_000;
 static AUDIO_HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
 /// v0.4.9: the exhaust-effect (roll coal) redirects are in place.
 static EXHAUST_FX_HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
@@ -1674,6 +1683,7 @@ extern "C" fn hooked_transmission_update(
 
     // SAFETY: `TRANS_UPDATE_ORIG_RVA` signature verified before installing the call-site hook.
     let orig: OrigFn = unsafe { core::mem::transmute(game_addr(TRANS_UPDATE_ORIG_RVA)) };
+    HOOK_CALL_MS.store(sys::now_ms(), Ordering::Relaxed);
 
     let target_trans = TARGET_TRANS_PTR.load(Ordering::Acquire);
     let mode = HOOK_MODE.load(Ordering::Acquire);
@@ -3955,6 +3965,10 @@ struct State {
 
     // Scheduler handle
     tick_task: Option<TaskId>,
+    /// v0.4.17: why the vehicle the player sits in is left to the game (logged once per change).
+    off_reason: Option<&'static str>,
+    /// v0.4.17: the gearbox hook staleness was logged for this car.
+    hook_stale_logged: bool,
 }
 
 impl State {
@@ -4044,6 +4058,8 @@ impl State {
             last_hud_ms: 0,
             last_hud_state: None,
             tick_task: None,
+            off_reason: None,
+            hook_stale_logged: false,
         }
     }
 
@@ -4561,44 +4577,108 @@ fn check_ground_vehicle(
     veh: &Vehicle<'_>,
     st: &mut State,
 ) -> Option<TransInfo> {
-    if me.death_state().ok()? != DeathState::Alive {
-        return None;
+    ground_vehicle_check(g, me, veh, st).ok()
+}
+
+/// v0.4.17: [`check_ground_vehicle`] with the reason a vehicle is left to the game (for the log).
+fn ground_vehicle_check(
+    g: &Game<'_>,
+    me: &viper::Ped<'_>,
+    veh: &Vehicle<'_>,
+    st: &mut State,
+) -> core::result::Result<TransInfo, &'static str> {
+    match me.death_state() {
+        Ok(DeathState::Alive) => {}
+        Ok(_) => return Err("the player is dying or dead"),
+        Err(_) => return Err("the player's death state can't be read"),
     }
     if g.cutscene_active() {
-        return None;
+        return Err("a cutscene is running");
     }
 
     // Only active while the player is the driver.
-    let driver = veh.driver().ok()??;
+    let driver = match veh.driver() {
+        Ok(Some(d)) => d,
+        Ok(None) => return Err("the vehicle has no driver"),
+        Err(_) => return Err("the vehicle's driver can't be read"),
+    };
     if driver.address() != me.address() {
-        return None;
+        return Err("the player is not the driver");
     }
 
     // Must have at least 2 wheels (excludes boats, jet skis, submarines, skid helis).
-    let wheels = veh.wheel_count().ok()?;
+    let wheels = veh.wheel_count().map_err(|_| "the wheel count can't be read")?;
     if wheels < 2 {
-        return None;
+        return Err("fewer than 2 wheels");
     }
 
     // Exclude aircraft with landing gear.
     if has_landing_gear(veh.address()) {
-        return None;
+        return Err("an aircraft (landing gear)");
     }
 
     st.ensure_model_cache(g);
     if let Ok(model) = veh.model() {
         if st.excluded_models.get(&model.hash()).copied().unwrap_or(false) {
-            return None;
+            return Err("a model the mod leaves alone");
         }
     }
 
     // Must have a real geared `CTransmission` (excludes 1-speed EVs/CVTs & non-transmission vehicles).
-    let info = read_trans_info(veh.address())?;
-    if info.is_cvt || info.num_gears < 2 {
-        return None;
+    let info = read_trans_info(veh.address()).ok_or("no gearbox found")?;
+    if info.is_cvt {
+        return Err("a CVT / electric drive");
+    }
+    if info.num_gears < 2 {
+        return Err("a single-speed gearbox");
     }
 
-    Some(info)
+    Ok(info)
+}
+
+/// v0.4.17: whether the gearbox call site holds the game's own call again (the hook was undone by
+/// someone else). Never true before the hook was installed.
+fn gearbox_hook_undone() -> bool {
+    if !HOOK_INSTALLED.load(Ordering::Acquire) {
+        return false;
+    }
+    let site = game_addr(TRANS_UPDATE_CALL_RVA);
+    if !readable(site, 5) {
+        return false;
+    }
+    // SAFETY: the 5 bytes were checked committed and readable just above.
+    let (op, rel) = unsafe { (*(site as *const u8), core::ptr::read_unaligned((site + 1) as *const i32)) };
+    op == 0xE8 && (site + 5).wrapping_add(rel as isize as usize) == game_addr(TRANS_UPDATE_ORIG_RVA)
+}
+
+/// v0.4.17: puts everything back in place: the gearbox hook (if someone undid it), the vehicle
+/// state (the current car is picked up fresh), the model list and the drive tick. Logs why.
+fn rearm(g: &Game<'_>, state: &Rc<RefCell<State>>, why: &str) {
+    let hook = if gearbox_hook_undone() {
+        HOOK_INSTALLED.store(false, Ordering::Release);
+        match install_gearbox_hook() {
+            Ok(_) => "gearbox hook was undone: installed again",
+            Err(e) => e,
+        }
+    } else if HOOK_INSTALLED.load(Ordering::Acquire) {
+        "gearbox hook in place"
+    } else {
+        match install_gearbox_hook() {
+            Ok(_) => "gearbox hook installed",
+            Err(e) => e,
+        }
+    };
+    let since = SIM_TICK_MS.load(Ordering::Relaxed);
+    let ago = if since == 0 { 0 } else { sys::now_ms().saturating_sub(since) };
+    viper::log!("manual-transmission: re-armed ({why}; drive tick last ran {ago} ms ago; {hook})");
+    if let Ok(mut st) = state.try_borrow_mut() {
+        st.hide_hud(g);
+        st.reset_vehicle_state();
+        st.off_reason = None;
+        st.model_cache_ready = false;
+        st.excluded_models.clear();
+    }
+    sync_tick_task(g, state);
 }
 
 fn try_shift(g: &Game<'_>, state: &Rc<RefCell<State>>, delta: i8) {
@@ -6107,12 +6187,14 @@ fn apply_range_split_presses(
 
 fn simulation_tick(g: &Game<'_>, state: &Rc<RefCell<State>>) -> Result<Flow> {
     let now = sys::now_ms();
+    SIM_TICK_MS.store(now.max(1), Ordering::Relaxed);
     controller_upkeep(g, now);
     let mut st = state.borrow_mut();
 
     if !st.enabled {
         st.hide_hud(g);
         st.reset_vehicle_state();
+        viper::log!("manual-transmission: drive tick stopped (Manual Transmission switched off)");
         return Ok(Flow::Stop);
     }
 
@@ -6139,6 +6221,8 @@ fn simulation_tick(g: &Game<'_>, state: &Rc<RefCell<State>>) -> Result<Flow> {
     }
     st.reload_range_config(g, now);
     let Ok(Some(veh)) = me.vehicle() else {
+        st.off_reason = None;
+        st.hook_stale_logged = false;
         st.note_exit(now);
         st.process_pending_exit(g, now);
         st.hide_hud(g);
@@ -6153,7 +6237,23 @@ fn simulation_tick(g: &Game<'_>, state: &Rc<RefCell<State>>) -> Result<Flow> {
         st.prev_kb_preset_down = false;
         return Ok(Flow::Continue);
     };
-    let Some(info) = check_ground_vehicle(g, &me, &veh, &mut st) else {
+    let info = match ground_vehicle_check(g, &me, &veh, &mut st) {
+        Ok(info) => {
+            if st.off_reason.take().is_some() {
+                viper::log!("manual-transmission: controlling the car again");
+            }
+            Some(info)
+        }
+        Err(reason) => {
+            if st.off_reason != Some(reason) {
+                st.off_reason = Some(reason);
+                let model = veh.model().map(|m| m.hash()).unwrap_or(0);
+                viper::log!("manual-transmission: left to the game: {reason} (vehicle model {model:016X})");
+            }
+            None
+        }
+    };
+    let Some(info) = info else {
         // A cutscene or death is not "left running": forget the pending gear. (During the exit
         // animation the player can briefly stop being the driver; that keeps it.)
         if g.cutscene_active() || me.death_state().ok() != Some(DeathState::Alive) {
@@ -6202,6 +6302,27 @@ fn simulation_tick(g: &Game<'_>, state: &Rc<RefCell<State>>) -> Result<Flow> {
     let fwd = basis.map(|b| b[1]).unwrap_or(Vec3::new(0.0, 1.0, 0.0));
     let up = basis.map(|b| b[2]).unwrap_or(Vec3::new(0.0, 0.0, 1.0));
     let fwd_speed = vel.x * fwd.x + vel.y * fwd.y + vel.z * fwd.z;
+
+    // v0.4.17: the gearbox hook must keep being called while a car the mod controls is driven.
+    let hook_ago = now.saturating_sub(HOOK_CALL_MS.load(Ordering::Relaxed));
+    if st.active_veh == Some(veh_key) && hook_ago > HOOK_STALE_MS {
+        if !st.hook_stale_logged {
+            st.hook_stale_logged = true;
+            let undone = gearbox_hook_undone();
+            viper::log!(
+                "manual-transmission: the gearbox hook has not been called for {hook_ago} ms (call site {})",
+                if undone { "holds the game's own call again: re-installing" } else { "still patched" }
+            );
+            if undone {
+                HOOK_INSTALLED.store(false, Ordering::Release);
+                if let Err(e) = install_gearbox_hook() {
+                    viper::log!("manual-transmission: re-installing the gearbox hook failed: {e}");
+                }
+            }
+        }
+    } else if hook_ago <= HOOK_STALE_MS {
+        st.hook_stale_logged = false;
+    }
 
     // Detect vehicle change (player entered a new car/bike/truck).
     if st.active_veh != Some(veh_key) || st.active_trans != info.ptr {
@@ -7262,7 +7383,13 @@ impl MtMenu {
                     "Gear {}, {}{}",
                     st.hud_gear().1,
                     st.trans_mode.label(),
-                    if st.active_trans != 0 { ", car hooked" } else { "" }
+                    if st.active_trans != 0 {
+                        String::from(", car hooked")
+                    } else if let Some(r) = st.off_reason {
+                        format!(", off: {r}")
+                    } else {
+                        String::new()
+                    }
                 ))
                 .description("What the mod sees now: the gear it holds, the transmission mode, and whether the car you drive is under its control"),
         }
@@ -7288,7 +7415,13 @@ impl MtMenu {
 }
 
 impl MenuHandler for MtMenu {
-    fn open(&mut self, _g: &Game<'_>) -> Result<Page> {
+    fn open(&mut self, g: &Game<'_>) -> Result<Page> {
+        // v0.4.17: opening the menu re-arms a drive tick that went quiet while the mod is on.
+        let enabled = self.state.try_borrow().map(|st| st.enabled).unwrap_or(false);
+        let last = SIM_TICK_MS.load(Ordering::Relaxed);
+        if enabled && last != 0 && sys::now_ms().saturating_sub(last) > TICK_STALE_MS {
+            rearm(g, &self.state, "menu opened while the drive tick was not running");
+        }
         Ok(self.build_page(PAGE_MAIN))
     }
 
@@ -7486,7 +7619,12 @@ impl MenuHandler for MtMenu {
         }
 
         if need_sync {
-            sync_tick_task(g, &self.state);
+            // v0.4.17: switching it on re-arms everything (hook, car state, tick), not just the tick.
+            if self.state.borrow().enabled {
+                rearm(g, &self.state, "switched on in the menu");
+            } else {
+                sync_tick_task(g, &self.state);
+            }
         }
 
         if let Some(page) = menu.page_mut() {
@@ -7605,9 +7743,21 @@ fn register(m: &mut Mod) {
             PROBE_CONTROLS.store(probe_on, Ordering::Relaxed);
             {
                 let mut p = probe::Probe::new();
+                let ws = Rc::clone(&s);
+                let mut next_check = 0u64;
                 g.every(16, move |g| {
                     if PROBE_CONTROLS.load(Ordering::Relaxed) {
                         p.tick(g);
+                    }
+                    // v0.4.17 watchdog: the drive tick must keep running while the mod is on.
+                    let now = sys::now_ms();
+                    if now >= next_check {
+                        next_check = now + 1_000;
+                        let enabled = ws.try_borrow().map(|st| st.enabled).unwrap_or(false);
+                        let last = SIM_TICK_MS.load(Ordering::Relaxed);
+                        if enabled && last != 0 && now.saturating_sub(last) > TICK_STALE_MS {
+                            rearm(g, &ws, "watchdog: the drive tick stopped running");
+                        }
                     }
                     Ok(Flow::Continue)
                 });
