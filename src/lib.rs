@@ -409,6 +409,19 @@ static HOOK_CLUTCH_CREEP_MODE: AtomicU8 = AtomicU8::new(2); // 0=Off, 1=Gentle, 
 static HOOK_CREEP_ACTIVE: AtomicBool = AtomicBool::new(false);
 static HOOK_SHIFT_THROTTLE_CUT: AtomicBool = AtomicBool::new(true);
 static HOOK_STALLED: AtomicBool = AtomicBool::new(false);
+/// v0.4.19 Jake brake: the setting ([`JakeBrakeMode`] as u8), whether it is braking now, when the
+/// current brake started (0: not braking), the physics frame it last ran, and the speed it took
+/// off in the current brake (f32 bits, m/s) plus the speed it started at (f32 bits), for the log.
+static HOOK_JAKE_MODE: AtomicU8 = AtomicU8::new(0);
+static HOOK_JAKE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static HOOK_JAKE_SINCE_MS: AtomicU64 = AtomicU64::new(0);
+static HOOK_JAKE_LAST_MS: AtomicU64 = AtomicU64::new(0);
+static HOOK_JAKE_DV_BITS: AtomicU32 = AtomicU32::new(0);
+static HOOK_JAKE_START_SPEED_BITS: AtomicU32 = AtomicU32::new(0);
+static HOOK_JAKE_SPEED_BITS: AtomicU32 = AtomicU32::new(0);
+/// When the last brake started and its last braking frame (ms), for the log's duration.
+static HOOK_JAKE_START_MS: AtomicU64 = AtomicU64::new(0);
+static HOOK_JAKE_END_MS: AtomicU64 = AtomicU64::new(0);
 static HOOK_ENGINE_OFF: AtomicBool = AtomicBool::new(false);
 static HOOK_AIRBORNE: AtomicBool = AtomicBool::new(false);
 static HOOK_SHIFT_CUT_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
@@ -650,6 +663,9 @@ enum Item {
     RangeNoClutch,
     RangePad,
     SplitPad,
+    CyclePad,
+    JakeBrake,
+    JakeSound,
 }
 
 /// The group pages listed on the main page, in order: `(page, title)`.
@@ -673,6 +689,7 @@ fn page_items(page: u32) -> &'static [Item] {
             Item::RevLimiter,
             Item::ShiftThrottleCut,
             Item::EngineBraking,
+            Item::JakeBrake,
             Item::KbPreset,
             Item::RangeSplit,
             Item::RangeNoClutch,
@@ -684,8 +701,8 @@ fn page_items(page: u32) -> &'static [Item] {
             Item::LaunchBite,
             Item::StallEngine,
         ],
-        PAGE_CONTROLLER => &[Item::CtrlPreset, Item::CtrlClutch, Item::RangePad, Item::SplitPad],
-        PAGE_SOUND => &[Item::FreeRevPops, Item::RollCoal, Item::SmokeIntensity],
+        PAGE_CONTROLLER => &[Item::CtrlPreset, Item::CtrlClutch, Item::RangePad, Item::SplitPad, Item::CyclePad],
+        PAGE_SOUND => &[Item::FreeRevPops, Item::JakeSound, Item::RollCoal, Item::SmokeIntensity],
         PAGE_HUD => &[Item::ShowHud, Item::SpeedUnits],
         PAGE_DEBUG => &[Item::ResetNeutral, Item::ProbeControls, Item::Status],
         _ => &[],
@@ -890,14 +907,20 @@ fn disable_veh_light_and_radio_conflicts_raw(ctx: SuppressCtx) {
 /// and just after (Right / Down: radio, lights, the HUD action). D-pad Left is never blocked and
 /// fires on the release of a short tap, so holding it still opens the vehicle menu.
 fn poll_range_split_raw(now_ms: u64, auto_mode: bool, preset: ControllerPreset, buttons: u16) {
-    if auto_mode || range::RS_MODE.load(Ordering::Relaxed) == 0 {
+    // v0.4.19: with a mode-cycle button set, the pad is read with the feature off too.
+    let cycle_pad = range::RS_CYCLE_PAD.load(Ordering::Relaxed) != range::PadButton::Off as u8;
+    // v0.4.19: also the game's own pad devices (what its update read: any runtime's pad, a
+    // DualSense the runtime presents as a pad), as the mod menus read them; XInput alone missed
+    // D-pad taps on some setups.
+    let buttons = buttons | pad::read_game_devices().map_or(0, |p| p.buttons);
+    if !cycle_pad && (auto_mode || range::RS_MODE.load(Ordering::Relaxed) == 0) {
         range::poll(now_ms, false, auto_mode, false, 0, false, false, false);
         return;
     }
     let sup = range::poll(
         now_ms,
         false,
-        false,
+        auto_mode,
         preset == ControllerPreset::DpadUpDown,
         buttons,
         ctrl_active_raw(CTRL_FRONTEND_LEFT),
@@ -2282,6 +2305,9 @@ extern "C" fn hooked_transmission_update(
         // v0.4.10: engine load for the roll-coal smoke (reads only).
         update_smoke_load(trans, mode, eff_throttle, idle_omega, max_omega, now_ms);
 
+        // v0.4.19: Jake (compression) brake, applied every physics frame.
+        jake_brake_step(mode, throttle_in, handbrake, idle_omega, max_omega, now_ms);
+
         // Publish live 60 Hz RPM & speed and push silky-smooth tachometer updates to Scaleform.
         publish_live_hud_from_physics(now_ms, idle_omega, max_omega);
     }
@@ -3180,6 +3206,7 @@ fn seed_missing_keybindings_toml(existing: &str) -> Option<String> {
         ("keys.transmission_mode", DEFAULT_KEY_TRANS_MODE),
         ("keys.range", range::DEFAULT_KEY_RANGE),
         ("keys.splitter", range::DEFAULT_KEY_SPLITTER),
+        ("keys.range_mode", range::DEFAULT_KEY_CYCLE),
     ] {
         if cfg.get(k).is_none() {
             cfg.set(k, default_val);
@@ -3397,6 +3424,201 @@ fn migrate_ctrl_clutch(stored: i64) -> (ControllerClutch, bool) {
         (ControllerClutch::RbR1, true)
     } else {
         (ControllerClutch::from_i64(stored), false)
+    }
+}
+
+/// v0.4.19: Jake brake strength (off by default).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum JakeBrakeMode {
+    Off = 0,
+    Light = 1,
+    Medium = 2,
+    Strong = 3,
+}
+
+impl JakeBrakeMode {
+    fn from_i64(v: i64) -> Self {
+        match v {
+            1 => Self::Light,
+            2 => Self::Medium,
+            3 => Self::Strong,
+            _ => Self::Off,
+        }
+    }
+    fn next(self) -> Self {
+        Self::from_i64((self as i64 + 1) % 4)
+    }
+    fn parse(s: &str) -> Option<Self> {
+        Some(match s.trim().trim_matches('"').to_ascii_lowercase().as_str() {
+            "off" | "false" | "0" => Self::Off,
+            "light" | "1" => Self::Light,
+            "medium" | "on" | "true" | "2" => Self::Medium,
+            "strong" | "3" => Self::Strong,
+            _ => return None,
+        })
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Light => "Light",
+            Self::Medium => "Medium",
+            Self::Strong => "Strong",
+        }
+    }
+    /// Deceleration (m/s^2) in 1st gear at the redline; less in taller gears and at lower revs.
+    fn peak_decel(self) -> f32 {
+        match self {
+            Self::Off => 0.0,
+            Self::Light => 1.6,
+            Self::Medium => 2.6,
+            Self::Strong => 3.8,
+        }
+    }
+}
+
+/// The Jake brake works from this share of the rev range (idle 0, redline 1) up.
+const JAKE_MIN_REV: f32 = 0.30;
+/// ... and down to this forward speed (m/s, ~11 km/h); it never slows the car below it.
+const JAKE_MIN_SPEED: f32 = 3.0;
+/// Ramp-in after it engages (a real one comes in over a couple of engine cycles, no jolt).
+const JAKE_RAMP_MS: u64 = 200;
+/// Jake brake sound: one game exhaust backfire per this many ms while it brakes (the game's
+/// engine one-shot has its own ~61-frame cooldown).
+const JAKE_POP_MS: u64 = 1100;
+
+/// v0.4.19 pure: whether the Jake brake works now (see [`compute_jake_decel`]).
+#[allow(clippy::too_many_arguments)]
+fn jake_eligible(
+    mode: JakeBrakeMode,
+    gear: i8,
+    rev_norm: f32,
+    fwd_speed: f32,
+    throttle_in: f32,
+    handbrake: bool,
+    airborne: bool,
+    stalled: bool,
+) -> bool {
+    mode != JakeBrakeMode::Off
+        && gear >= 1
+        && throttle_in < 0.05
+        && !handbrake
+        && !airborne
+        && !stalled
+        && rev_norm.is_finite()
+        && rev_norm >= JAKE_MIN_REV
+        && fwd_speed > JAKE_MIN_SPEED
+}
+
+/// v0.4.19 pure: the Jake brake's deceleration (m/s^2, `>= 0`). Only in a forward gear with the
+/// clutch engaged (the caller's locked-gear mode), throttle released, no handbrake, wheels on the
+/// ground, engine running, above [`JAKE_MIN_REV`] and [`JAKE_MIN_SPEED`]. Stronger at high revs
+/// and in low gears (the retarding torque goes through the gear ratio), like the real thing.
+#[allow(clippy::too_many_arguments)]
+fn compute_jake_decel(
+    mode: JakeBrakeMode,
+    gear: i8,
+    rev_norm: f32,
+    fwd_speed: f32,
+    throttle_in: f32,
+    handbrake: bool,
+    airborne: bool,
+    stalled: bool,
+    engaged_ms: u64,
+) -> f32 {
+    if !jake_eligible(mode, gear, rev_norm, fwd_speed, throttle_in, handbrake, airborne, stalled) {
+        return 0.0;
+    }
+    let x = ((rev_norm - JAKE_MIN_REV) / (1.0 - JAKE_MIN_REV)).clamp(0.0, 1.0);
+    let rev_curve = 0.45 + 0.55 * x;
+    let gear_mult = match gear {
+        1 => 1.00,
+        2 => 0.92,
+        3 => 0.84,
+        4 => 0.76,
+        5 => 0.68,
+        _ => 0.60,
+    };
+    let ramp = (engaged_ms as f32 / JAKE_RAMP_MS as f32).clamp(0.0, 1.0);
+    mode.peak_decel() * rev_curve * gear_mult * ramp
+}
+
+/// v0.4.19: one physics frame of the Jake brake: takes speed off along the car's forward axis
+/// (the same velocity write the game's physics component takes; we run on its update thread).
+fn jake_brake_step(mode: u8, throttle_in: f32, handbrake: bool, idle_omega: f32, max_omega: f32, now_ms: u64) {
+    let jmode = JakeBrakeMode::from_i64(HOOK_JAKE_MODE.load(Ordering::Relaxed) as i64);
+    let last = HOOK_JAKE_LAST_MS.swap(now_ms, Ordering::Relaxed);
+    let stop = || {
+        HOOK_JAKE_ACTIVE.store(false, Ordering::Release);
+        HOOK_JAKE_SINCE_MS.store(0, Ordering::Relaxed);
+    };
+    if jmode == JakeBrakeMode::Off
+        || mode != HOOK_MODE_LOCKED_GEAR
+        || HOOK_IS_REVERSE.load(Ordering::Relaxed)
+        || HOOK_AUTO_MODE.load(Ordering::Relaxed)
+        || HOOK_ANY_CLUTCH_HELD.load(Ordering::Relaxed)
+        || HOOK_LAUNCH_UNTIL_MS.load(Ordering::Relaxed) > now_ms
+    {
+        stop();
+        return;
+    }
+    let dt = if last == 0 { 0.0 } else { now_ms.saturating_sub(last).min(50) as f32 / 1000.0 };
+    let first_fwd = HOOK_FIRST_FWD_IDX.load(Ordering::Relaxed);
+    let gear = (HOOK_TARGET_GEAR.load(Ordering::Relaxed) - first_fwd + 1).clamp(0, 8) as i8;
+    let c_eng = HOOK_CENGINE_PTR.load(Ordering::Acquire);
+    let veh = TARGET_VEH_PTR.load(Ordering::Acquire);
+    if !plausible(c_eng)
+        || !plausible(veh)
+        || engine::Pool::Vehicles.slot_of(veh) != Some(TARGET_VEH_SLOT.load(Ordering::Relaxed))
+    {
+        stop();
+        return;
+    }
+    // SAFETY: `c_eng` is the hooked car's live `CEngine` and `veh` is verified live in the vehicle
+    // pool at the hooked car's slot; this runs inside that car's own physics update.
+    unsafe {
+        let omega = engine::rd::<f32>(c_eng + CENGINE_OMEGA_OFF);
+        let eng_max = engine::rd::<f32>(c_eng + CENGINE_MAX_OMEGA_OFF);
+        let eng_idle = engine::rd::<f32>(c_eng + CENGINE_IDLE_OMEGA_OFF);
+        let Some((eff_idle, eff_max)) = resolve_engine_omega_bounds(eng_idle, eng_max, idle_omega, max_omega) else {
+            stop();
+            return;
+        };
+        let rev_norm = (omega - eff_idle) / (eff_max - eff_idle).max(1.0);
+        let Some(vel) = engine::velocity(veh) else {
+            stop();
+            return;
+        };
+        let fwd = engine::basis(veh)[1];
+        let fwd_speed = vel.x * fwd.x + vel.y * fwd.y + vel.z * fwd.z;
+        let since = HOOK_JAKE_SINCE_MS.load(Ordering::Relaxed);
+        let engaged_ms = if since == 0 { 0 } else { now_ms.saturating_sub(since) };
+        let airborne = HOOK_AIRBORNE.load(Ordering::Relaxed);
+        let stalled = HOOK_STALLED.load(Ordering::Relaxed);
+        if !jake_eligible(jmode, gear, rev_norm, fwd_speed, throttle_in, handbrake, airborne, stalled) {
+            stop();
+            return;
+        }
+        let a = compute_jake_decel(jmode, gear, rev_norm, fwd_speed, throttle_in, handbrake, airborne, stalled, engaged_ms);
+        if since == 0 {
+            HOOK_JAKE_SINCE_MS.store(now_ms.max(1), Ordering::Relaxed);
+            HOOK_JAKE_DV_BITS.store(0f32.to_bits(), Ordering::Relaxed);
+            HOOK_JAKE_START_SPEED_BITS.store(fwd_speed.to_bits(), Ordering::Relaxed);
+            HOOK_JAKE_START_MS.store(now_ms, Ordering::Relaxed);
+            HOOK_JAKE_ACTIVE.store(true, Ordering::Release);
+        }
+        HOOK_JAKE_SPEED_BITS.store(fwd_speed.to_bits(), Ordering::Relaxed);
+        HOOK_JAKE_END_MS.store(now_ms, Ordering::Relaxed);
+        let dv = (a * dt).min((fwd_speed - JAKE_MIN_SPEED).max(0.0));
+        if dv > 0.0 && dv.is_finite() {
+            let mut v = vel;
+            v.x -= fwd.x * dv;
+            v.y -= fwd.y * dv;
+            v.z -= fwd.z * dv;
+            if engine::set_velocity(veh, v) {
+                let total = f32::from_bits(HOOK_JAKE_DV_BITS.load(Ordering::Relaxed)) + dv;
+                HOOK_JAKE_DV_BITS.store(total.to_bits(), Ordering::Relaxed);
+            }
+        }
     }
 }
 
@@ -3876,6 +4098,16 @@ struct State {
     last_pop_ms: u64,
     shift_throttle_cut: bool,
     engine_braking: EngineBrakingMode,
+    /// v0.4.19: Jake brake strength (off by default) and its exhaust-pop sound.
+    jake_brake: JakeBrakeMode,
+    jake_sound: bool,
+    /// v0.4.19: the last Jake brake pop (ms) and whether the brake was on at the last tick.
+    jake_last_pop_ms: u64,
+    jake_was_active: bool,
+    /// Exhaust pops the game played for the current Jake brake (for the log).
+    jake_pops: u32,
+    /// v0.4.19: the last `mt_jake_brake` read from the config files.
+    jake_file_cfg: Option<JakeBrakeMode>,
     clutch_creep: ClutchCreepMode,
     launch_bite: LaunchBiteMode,
     stall_engine: bool,
@@ -3892,6 +4124,8 @@ struct State {
     range_no_clutch: bool,
     range_pad: range::PadButton,
     split_pad: range::PadButton,
+    /// v0.4.19: the pad button that cycles the range / splitter mode (Off by default).
+    cycle_pad: range::PadButton,
     /// The range / splitter values the config files held at the last check (file changes apply,
     /// unchanged files never undo a menu change), and when the files were last read.
     range_file_cfg: Option<range::FileCfg>,
@@ -3987,6 +4221,12 @@ impl State {
             last_pop_ms: 0,
             shift_throttle_cut: true,
             engine_braking: EngineBrakingMode::Normal,
+            jake_brake: JakeBrakeMode::Off,
+            jake_sound: true,
+            jake_last_pop_ms: 0,
+            jake_was_active: false,
+            jake_pops: 0,
+            jake_file_cfg: None,
             clutch_creep: ClutchCreepMode::Normal,
             launch_bite: LaunchBiteMode::Aggressive,
             stall_engine: true,
@@ -4000,6 +4240,7 @@ impl State {
             range_no_clutch: false,
             range_pad: range::PadButton::DpadLeft,
             split_pad: range::PadButton::DpadRight,
+            cycle_pad: range::PadButton::Off,
             range_file_cfg: None,
             range_cfg_checked_ms: 0,
             auto_sel: AutoSel::N,
@@ -4100,6 +4341,9 @@ impl State {
                 }
             }
         };
+        self.jake_brake = JakeBrakeMode::from_i64(s.get_i64("mt.jake_brake").unwrap_or(0));
+        HOOK_JAKE_MODE.store(self.jake_brake as u8, Ordering::Relaxed);
+        self.jake_sound = s.get_bool("mt.jake_sound").unwrap_or(true);
         self.clutch_creep = ClutchCreepMode::from_stored(
             s.get_i64("mt.clutch_creep_mode"),
             s.get_bool("mt.clutch_creep"),
@@ -4128,6 +4372,9 @@ impl State {
         self.split_pad = s
             .get_i64("mt.splitter_pad")
             .map_or(range::PadButton::DpadRight, |v| range::PadButton::from_u8(v.clamp(0, 3) as u8));
+        self.cycle_pad = s
+            .get_i64("mt.range_mode_pad")
+            .map_or(range::PadButton::Off, |v| range::PadButton::from_u8(v.clamp(0, 3) as u8));
         self.publish_range_settings();
     }
 
@@ -4137,8 +4384,10 @@ impl State {
         range::RS_NO_CLUTCH.store(self.range_no_clutch, Ordering::Relaxed);
         range::RS_RANGE_PAD.store(self.range_pad as u8, Ordering::Relaxed);
         range::RS_SPLIT_PAD.store(self.split_pad as u8, Ordering::Relaxed);
+        range::RS_CYCLE_PAD.store(self.cycle_pad as u8, Ordering::Relaxed);
         if self.range_mode & range::RS_RANGE == 0 {
-            range::RS_HIGH.store(false, Ordering::Relaxed);
+            // v0.4.19: high range is the stock gearing, so a range switched back on starts there.
+            range::RS_HIGH.store(true, Ordering::Relaxed);
         }
         if self.range_mode & range::RS_SPLIT == 0 {
             range::RS_SPLIT_HIGH.store(false, Ordering::Relaxed);
@@ -4153,7 +4402,21 @@ impl State {
             return;
         }
         self.range_cfg_checked_ms = now;
-        let f = range::read_file_cfg(&read_merged_config());
+        let merged = read_merged_config();
+        let f = range::read_file_cfg(&merged);
+        // v0.4.19: `[mod] mt_jake_brake = "off" | "light" | "medium" | "strong"`, same rule.
+        let jake = merged.get("mod.mt_jake_brake").and_then(JakeBrakeMode::parse);
+        if let Some(v) = jake.filter(|&v| self.jake_file_cfg.is_none() || self.jake_file_cfg != Some(v)) {
+            if self.jake_brake != v {
+                self.jake_brake = v;
+                HOOK_JAKE_MODE.store(v as u8, Ordering::Relaxed);
+                viper::log!("manual-transmission: jake brake from config: {}", v.label());
+                self.save(g);
+            }
+        }
+        if jake.is_some() {
+            self.jake_file_cfg = jake;
+        }
         let last = self.range_file_cfg.unwrap_or_default();
         let first = self.range_file_cfg.is_none();
         let mut changed = false;
@@ -4172,6 +4435,10 @@ impl State {
         if let Some(v) = f.split_pad.filter(|&v| first || last.split_pad != Some(v)) {
             changed |= self.split_pad != v;
             self.split_pad = v;
+        }
+        if let Some(v) = f.cycle_pad.filter(|&v| first || last.cycle_pad != Some(v)) {
+            changed |= self.cycle_pad != v;
+            self.cycle_pad = v;
         }
         self.range_file_cfg = Some(f);
         if changed {
@@ -4201,6 +4468,8 @@ impl State {
         let _ = s.set("mt.smoke_intensity", self.smoke_intensity as i64);
         let _ = s.set("mt.shift_throttle_cut", self.shift_throttle_cut);
         let _ = s.set("mt.engine_braking_mode", self.engine_braking as i64);
+        let _ = s.set("mt.jake_brake", self.jake_brake as i64);
+        let _ = s.set("mt.jake_sound", self.jake_sound);
         let _ = s.set("mt.clutch_creep_mode", self.clutch_creep as i64);
         let _ = s.set("mt.launch_bite", self.launch_bite as i64);
         let _ = s.set("mt.stall_engine", self.stall_engine);
@@ -4213,6 +4482,7 @@ impl State {
         let _ = s.set("mt.range_without_clutch", self.range_no_clutch);
         let _ = s.set("mt.range_pad", self.range_pad as i64);
         let _ = s.set("mt.splitter_pad", self.split_pad as i64);
+        let _ = s.set("mt.range_mode_pad", self.cycle_pad as i64);
     }
 
     fn ensure_model_cache(&mut self, g: &Game<'_>) {
@@ -4548,7 +4818,7 @@ impl State {
 
     fn reset_vehicle_state(&mut self) {
         self.release_active_transmission();
-        // v0.4.15: a new car starts in low range with the split low.
+        // v0.4.19: a new car starts in high range (stock gearing) with the split low.
         range::reset_box();
         self.active_veh = None;
         self.stalled = false;
@@ -4831,6 +5101,22 @@ fn toggle_trans_mode(g: &Game<'_>, state: &Rc<RefCell<State>>) {
     let label = st.trans_mode.label();
     drop(st);
     let _ = g.notify(&format!("Manual Transmission: {label}"));
+}
+
+/// v0.4.19: the `range_mode` action (keyboard Y by default): Off -> Range -> Splitter -> Range +
+/// Splitter -> Off, saved, with a notification (the HUD gear label shows the new mode too).
+fn cycle_range_mode(g: &Game<'_>, state: &Rc<RefCell<State>>) {
+    let mut st = state.borrow_mut();
+    if !st.enabled {
+        return;
+    }
+    st.range_mode = range::next_mode(st.range_mode);
+    st.publish_range_settings();
+    st.save(g);
+    let label = range::mode_label(st.range_mode);
+    drop(st);
+    viper::log!("manual-transmission: range / splitter mode -> {label} (key)");
+    let _ = g.notify(&format!("Manual Transmission: Range / Splitter: {label}"));
 }
 
 fn apply_trans_mode_switch(st: &mut State) {
@@ -6667,6 +6953,18 @@ fn simulation_tick(g: &Game<'_>, state: &Rc<RefCell<State>>) -> Result<Flow> {
         poll_range_split_raw(now, auto_mode, st.ctrl_preset, pad_state.buttons);
     }
     apply_range_split_presses(&mut st, now, clutch_held, eff_clutch_mode, auto_mode);
+    // v0.4.19: mode-cycle pad presses (the `range_mode` key cycles at once, see `cycle_range_mode`).
+    let cycles = range::RS_PENDING_CYCLE.swap(0, Ordering::AcqRel);
+    if cycles > 0 && st.enabled {
+        for _ in 0..cycles.min(3) {
+            st.range_mode = range::next_mode(st.range_mode);
+        }
+        st.publish_range_settings();
+        st.save(g);
+        let label = range::mode_label(st.range_mode);
+        viper::log!("manual-transmission: range / splitter mode -> {label} (pad)");
+        let _ = g.notify(&format!("Manual Transmission: Range / Splitter: {label}"));
+    }
     HOOK_LOGICAL_GEAR.store(st.gear as i32, Ordering::Relaxed);
     HOOK_AUTO_SEL.store(st.auto_sel as u8, Ordering::Relaxed);
     // v0.4.1: `1` is a range too (min = max = 1st), enforced by the same gearbox clamp as `2` / `D`.
@@ -7218,6 +7516,48 @@ fn simulation_tick(g: &Game<'_>, state: &Rc<RefCell<State>>) -> Result<Flow> {
         }
     }
 
+    // v0.4.19: Jake brake sound (the game's exhaust backfire about once a second while it brakes)
+    // and one log line per brake with the speed it took off.
+    {
+        let jake_on = HOOK_JAKE_ACTIVE.load(Ordering::Acquire);
+        if jake_on {
+            if !st.jake_was_active {
+                st.jake_pops = 0;
+                viper::log!(
+                    "manual-transmission: jake brake on: {} gear={} rpm={:.0} speed={:.1} m/s",
+                    st.jake_brake.label(),
+                    st.gear,
+                    st.rpm,
+                    f32::from_bits(HOOK_JAKE_START_SPEED_BITS.load(Ordering::Relaxed))
+                );
+            }
+            if st.jake_sound && now.saturating_sub(st.jake_last_pop_ms) >= JAKE_POP_MS {
+                st.jake_last_pop_ms = now;
+                if trigger_exhaust_backfire(veh.address()) {
+                    st.jake_pops += 1;
+                }
+            }
+        } else if st.jake_was_active {
+            let ms = HOOK_JAKE_END_MS
+                .load(Ordering::Relaxed)
+                .saturating_sub(HOOK_JAKE_START_MS.load(Ordering::Relaxed))
+                .max(1);
+            let dv = f32::from_bits(HOOK_JAKE_DV_BITS.load(Ordering::Relaxed));
+            let (v0, v1) = (
+                f32::from_bits(HOOK_JAKE_START_SPEED_BITS.load(Ordering::Relaxed)),
+                f32::from_bits(HOOK_JAKE_SPEED_BITS.load(Ordering::Relaxed)),
+            );
+            let secs = ms as f32 / 1000.0;
+            viper::log!(
+                "manual-transmission: jake brake off after {ms} ms: {v0:.1} -> {v1:.1} m/s ({:.2} m/s^2 in all, {:.2} m/s^2 of it the jake brake's {dv:.1} m/s), {} exhaust pop(s)",
+                (v0 - v1) / secs,
+                dv / secs,
+                st.jake_pops
+            );
+        }
+        st.jake_was_active = jake_on;
+    }
+
     // v0.4.8: exhaust backfire on a high-rev lift-off while free-revving (Neutral / clutch in).
     {
         let free_rev_now = decoupled
@@ -7375,7 +7715,7 @@ impl MtMenu {
                     .description("Scales the roll-coal smoke (25% to 200%). Above 100% the smoke reaches full at a lower engine load"),
             Item::RangeSplit => Row::action("Range / Splitter")
                 .detail(range::mode_label(st.range_mode))
-                .description("Truck-style gearbox. Range: the range key / button switches Low (your car's gears) and High (the same gears again, continuing past top gear), so twice the gears. Splitter: its key / button splits each gear into a low and a high half step. HUD shows L3 / H5 / 4+. Keys: range (L), splitter (K), rebindable in Key Bindings. Off: the gearbox is unchanged"),
+                .description("Truck-style gearbox. Range: the range key / button switches High (your car's normal gearing) and Low (a 2.25:1 reduction on every gear: shorter gears, more pulling power, lower top speed, like a 4x4's low range). Splitter: its key / button splits each gear into a low and a high half step. HUD shows H3 / L3 / 4+. Keys: range (L), splitter (K), range_mode (Y) cycles Off / Range / Splitter / Both, all rebindable in Key Bindings. Off: the gearbox is unchanged"),
             Item::RangeNoClutch => Row::toggle("Range Shift Without Clutch", st.range_no_clutch)
                 .description("Off: with Manual Clutch the range only changes with the clutch in or in Neutral (otherwise GRIND). On: it changes any time. Auto Clutch always dips the clutch for it. The splitter never needs the clutch"),
             Item::RangePad => Row::action("Range Button")
@@ -7384,6 +7724,14 @@ impl MtMenu {
             Item::SplitPad => Row::action("Splitter Button")
                 .detail(st.split_pad.label())
                 .description("Controller button for the splitter (with Range / Splitter on). D-Pad Down is skipped while the shift preset is D-Pad Up / Down"),
+            Item::CyclePad => Row::action("Range Mode Button")
+                .detail(st.cycle_pad.label())
+                .description("Controller button that cycles Range / Splitter (Off, Range, Splitter, Range + Splitter), like the range_mode key (Y). Off by default; it can't share the Range or Splitter button, and D-Pad Down is skipped while the shift preset is D-Pad Up / Down"),
+            Item::JakeBrake => Row::action("Jake Brake")
+                .detail(st.jake_brake.label())
+                .description("Truck-style compression (Jake) brake: strong engine braking when you lift off the throttle in gear with the clutch out, above about a third of the rev range, fading out at walking pace. Stacks with Engine Braking; strongest in low gears and at high revs (downshift to brake harder). Off / Light / Medium / Strong"),
+            Item::JakeSound => Row::toggle("Jake Brake Sound", st.jake_sound)
+                .description("While the Jake brake is working, the game's exhaust backfire pops about once a second (the game has no dedicated engine-brake sound; its backfire one-shot has a built-in one-second cooldown)"),
             Item::ProbeControls => Row::toggle("Log Controls", PROBE_CONTROLS.load(Ordering::Relaxed))
                 .description("Writes which game controls read as held to the mod's log whenever they change (for bug reports about buttons). Not saved: off at the next start"),
             Item::Status => Row::action("Status")
@@ -7600,12 +7948,37 @@ impl MenuHandler for MtMenu {
                         st.range_pad = st
                             .range_pad
                             .next(st.split_pad, st.ctrl_preset == ControllerPreset::DpadUpDown);
+                        if st.cycle_pad != range::PadButton::Off
+                            && (st.cycle_pad == st.range_pad || st.cycle_pad == st.split_pad)
+                        {
+                            st.cycle_pad = range::PadButton::Off;
+                        }
                         st.publish_range_settings();
+                    }
+                    Some(Item::CyclePad) => {
+                        st.cycle_pad = st.cycle_pad.next_avoiding(
+                            st.range_pad,
+                            st.split_pad,
+                            st.ctrl_preset == ControllerPreset::DpadUpDown,
+                        );
+                        st.publish_range_settings();
+                    }
+                    Some(Item::JakeBrake) => {
+                        st.jake_brake = st.jake_brake.next();
+                        HOOK_JAKE_MODE.store(st.jake_brake as u8, Ordering::Relaxed);
+                    }
+                    Some(Item::JakeSound) => {
+                        st.jake_sound = !st.jake_sound;
                     }
                     Some(Item::SplitPad) => {
                         st.split_pad = st
                             .split_pad
                             .next(st.range_pad, st.ctrl_preset == ControllerPreset::DpadUpDown);
+                        if st.cycle_pad != range::PadButton::Off
+                            && (st.cycle_pad == st.range_pad || st.cycle_pad == st.split_pad)
+                        {
+                            st.cycle_pad = range::PadButton::Off;
+                        }
                         st.publish_range_settings();
                     }
                     Some(Item::ResetNeutral) => {
@@ -7716,6 +8089,14 @@ fn register(m: &mut Mod) {
         range::queue_key_press(false);
         Ok(())
     });
+    // v0.4.19: cycles the range / splitter mode (Off, Range, Splitter, Both).
+    {
+        let s = Rc::clone(&state);
+        m.action("range_mode", Key::Y, move |g| {
+            cycle_range_mode(g, &s);
+            Ok(())
+        });
+    }
 
     // Startup hook: install real CTransmission::Update & VehicleControl_SetChannel hooks,
     // load settings & resolved keybindings, start tick loop.
@@ -7829,6 +8210,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn jake_brake_only_off_throttle_in_gear_above_its_revs_and_speed() {
+        use JakeBrakeMode::*;
+        let d = |m, g, rev, spd, thr, hb, air, st| compute_jake_decel(m, g, rev, spd, thr, hb, air, st, 1000);
+        // Off by default and when switched off.
+        assert_eq!(JakeBrakeMode::from_i64(0), Off);
+        assert_eq!(d(Off, 3, 0.9, 20.0, 0.0, false, false, false), 0.0);
+        let on = d(Medium, 3, 0.9, 20.0, 0.0, false, false, false);
+        assert!(on > 1.5 && on < 2.6, "{on}");
+        // Throttle, Neutral / Reverse, handbrake, airborne, stalled, low revs, crawling: nothing.
+        assert_eq!(d(Medium, 3, 0.9, 20.0, 0.2, false, false, false), 0.0);
+        assert_eq!(d(Medium, 0, 0.9, 20.0, 0.0, false, false, false), 0.0);
+        assert_eq!(d(Medium, -1, 0.9, 20.0, 0.0, false, false, false), 0.0);
+        assert_eq!(d(Medium, 3, 0.9, 20.0, 0.0, true, false, false), 0.0);
+        assert_eq!(d(Medium, 3, 0.9, 20.0, 0.0, false, true, false), 0.0);
+        assert_eq!(d(Medium, 3, 0.9, 20.0, 0.0, false, false, true), 0.0);
+        assert_eq!(d(Medium, 3, 0.2, 20.0, 0.0, false, false, false), 0.0);
+        assert_eq!(d(Medium, 3, 0.9, 2.0, 0.0, false, false, false), 0.0);
+        // Stronger with revs, in lower gears and with the strength setting.
+        assert!(d(Medium, 3, 1.0, 20.0, 0.0, false, false, false) > d(Medium, 3, 0.5, 20.0, 0.0, false, false, false));
+        assert!(d(Medium, 2, 0.8, 20.0, 0.0, false, false, false) > d(Medium, 6, 0.8, 20.0, 0.0, false, false, false));
+        assert!(d(Light, 3, 0.8, 20.0, 0.0, false, false, false) < on && on < d(Strong, 3, 0.9, 20.0, 0.0, false, false, false));
+        // Ramps in over JAKE_RAMP_MS.
+        assert_eq!(compute_jake_decel(Strong, 2, 0.9, 20.0, 0.0, false, false, false, 0), 0.0);
+        let half = compute_jake_decel(Strong, 2, 0.9, 20.0, 0.0, false, false, false, JAKE_RAMP_MS / 2);
+        let full = compute_jake_decel(Strong, 2, 0.9, 20.0, 0.0, false, false, false, JAKE_RAMP_MS);
+        assert!((half * 2.0 - full).abs() < 1e-4);
+        assert_eq!(Strong.next(), Off);
+        assert_eq!(JakeBrakeMode::parse("\"Strong\""), Some(Strong));
+        assert_eq!(JakeBrakeMode::parse("off"), Some(Off));
+        assert_eq!(JakeBrakeMode::parse("x"), None);
+    }
+
+    #[test]
     fn menu_groups_show_every_setting_once() {
         let all = [
             Item::Enabled, Item::ClutchMode, Item::AutoClutchArmed, Item::ShowHud, Item::SpeedUnits,
@@ -7836,7 +8250,8 @@ mod tests {
             Item::LaunchBite, Item::StallEngine, Item::KbPreset, Item::CtrlPreset, Item::CtrlClutch,
             Item::ResetNeutral, Item::TransMode, Item::StartGear, Item::FreeRevPops, Item::RollCoal,
             Item::SmokeIntensity, Item::ProbeControls, Item::Status, Item::RangeSplit,
-            Item::RangeNoClutch, Item::RangePad, Item::SplitPad,
+            Item::RangeNoClutch, Item::RangePad, Item::SplitPad, Item::CyclePad, Item::JakeBrake,
+            Item::JakeSound,
         ];
         let pages = [PAGE_MAIN, PAGE_GEARBOX, PAGE_CLUTCH, PAGE_CONTROLLER, PAGE_SOUND, PAGE_HUD, PAGE_DEBUG];
         for item in all {

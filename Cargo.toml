@@ -1,7 +1,7 @@
 [package]
 name = "viper-manual-transmission"
-description = "Manual Transmission: hooks directly into GTA VI's real gearbox (CTransmission & CEngine) for true R/N/1-8 manual shifting, genuine downshift RPM blips, free-revving Neutral with engine sound and exhaust pops, Auto/Manual clutch with stall simulation (hold L1/LB or R1/RB on a controller), controller presets, an optional automatic P/R/N/D/2/1 mode, an optional truck-style range box and splitter, a Scaleform Gear & RPM HUD, and a grouped menu that works with a controller."
-version = "0.4.18"
+description = "Manual Transmission: hooks directly into GTA VI's real gearbox (CTransmission & CEngine) for true R/N/1-8 manual shifting, genuine downshift RPM blips, free-revving Neutral with engine sound and exhaust pops, Auto/Manual clutch with stall simulation (hold L1/LB or R1/RB on a controller), controller presets, an optional automatic P/R/N/D/2/1 mode, an optional range box (High = stock, Low = 2.25:1 reduction) and splitter with a mode-cycle key, an optional Jake brake, a Scaleform Gear & RPM HUD, and a grouped menu that works with a controller."
+version = "0.4.19"
 edition = "2021"
 license = "GPL-3.0-or-later"
 publish = false

@@ -1,5 +1,36 @@
 # Changelog
 
+## v0.4.19
+
+- **Fixed: the range box had High and Low the wrong way round.** In High the car barely moved:
+  High continued past your top gear (H1 sat one step above the top Low gear). Now **High is your
+  car's normal gearing** and **Low puts a 2.25:1 reduction on every forward gear**, like a 4x4's low
+  range: shorter gears, 2.25x the pulling torque, and about 44% of the top speed in each gear.
+  Measured in game (Comet, 1st gear at the limiter): Range off 15.9 m/s, High 15.3-15.4 m/s, Low
+  7.1 m/s. A car (and a range switched back on) starts in High. The splitter is unchanged: half a
+  gear step, in High and in Low. The HUD shows `H3` / `L3` / `4+` / `L4+` as before.
+- **New: a key to cycle Range / Splitter** (Off -> Range -> Splitter -> Range + Splitter -> Off),
+  with a notification of the new mode. The `range_mode` action is on **Y** by default (rebind it in
+  VIper -> Key Bindings, `[keys] range_mode = "Y"`). On a controller, pick a button under Controller
+  Buttons -> Range Mode Button (Off by default; D-Pad Down, or D-Pad Left / Right when the range or
+  splitter isn't on them). It works with Range / Splitter off too, so one press turns it on. Config:
+  `[mod] mt_range_mode_pad = "dpad down"`.
+- The range / splitter / mode buttons also read the game's own pad devices now (as the mod menus
+  do), so D-pad taps register on setups where XInput alone missed them.
+- **New: Jake Brake** (Gearbox & Shifting, **off by default**: Off / Light / Medium / Strong). A
+  truck-style compression brake: when you lift off the throttle in gear with the clutch out, above
+  about a third of the rev range, it slows the car every physics frame, strongest at high revs and in
+  low gears (downshift to brake harder), fading out below about 11 km/h. It stacks with Engine
+  Braking. Measured in game (Comet, 1st gear, 15 m/s down to 7 m/s): Medium took 1.43 m/s^2 off on
+  top of the car's own 1.89 m/s^2, Strong 1.67 m/s^2 (3.3 m/s^2 in all, about twice the car alone);
+  with it off nothing changes. Config: `[mod] mt_jake_brake = "off" | "light" | "medium" |
+  "strong"`.
+- **Jake Brake Sound** (Sound & Effects, on): while the Jake brake works, the game's exhaust
+  backfire pops about once a second. The game has no engine-brake sound of its own: its engine
+  one-shot sound only has backfire, exhaust pop, upshift, downshift and rev limiter variants, and
+  it plays at most one per second.
+- Tested from a cold game launch four times (the mod hooks the gearbox on every start).
+
 ## v0.4.18
 
 - **Fixed: Manual Transmission didn't start when the game loaded with the player hurt** (no HUD,

@@ -3,9 +3,11 @@
 //! Both sit on top of the game's own gear ratios, as one multiplier on the effective ratio the
 //! gearbox hook writes (`ratios[gear] * final_drive`):
 //!
-//! * Range box: low range is the car's own gears 1..N. High range continues past them: gear k in
-//!   high range is gear k times the box's whole spread plus one average gear step, so H1 sits one
-//!   step above the top low gear and the box has 2N gears.
+//! * Range box (v0.4.19, like a 4x4 transfer case): high range is the car's own (stock) gearing;
+//!   low range puts a fixed [`LOW_RANGE_REDUCTION`] (2.25:1) in front of every forward gear:
+//!   shorter gears, 2.25x the pulling torque, and 1 / 2.25 of the top speed in each gear. (0.4.15
+//!   to 0.4.18 had it the other way round: low was the stock box and high continued past top gear,
+//!   so the car barely moved in high.)
 //! * Splitter: the high half of a gear is half a gear step taller (the square root of the average
 //!   step), so it sits between gear k and k+1.
 //!
@@ -23,8 +25,8 @@ pub const RS_BOTH: u8 = RS_RANGE | RS_SPLIT;
 
 /// Which parts are on (`RS_*` bits; 0 = the feature is off and nothing below changes anything).
 pub static RS_MODE: AtomicU8 = AtomicU8::new(0);
-/// High range selected.
-pub static RS_HIGH: AtomicBool = AtomicBool::new(false);
+/// High range (the car's stock gearing) selected; a new car starts in high.
+pub static RS_HIGH: AtomicBool = AtomicBool::new(true);
 /// Splitter in its high (taller) half.
 pub static RS_SPLIT_HIGH: AtomicBool = AtomicBool::new(false);
 /// Range changes allowed without the clutch (and in gear).
@@ -32,9 +34,13 @@ pub static RS_NO_CLUTCH: AtomicBool = AtomicBool::new(false);
 /// Pad buttons ([`PadButton`] as u8).
 pub static RS_RANGE_PAD: AtomicU8 = AtomicU8::new(PadButton::DpadLeft as u8);
 pub static RS_SPLIT_PAD: AtomicU8 = AtomicU8::new(PadButton::DpadRight as u8);
+/// v0.4.19: pad button that cycles the mode (Off -> Range -> Splitter -> Both); Off by default.
+pub static RS_CYCLE_PAD: AtomicU8 = AtomicU8::new(PadButton::Off as u8);
 /// Presses not yet handled by the home thread (each press counts once).
 pub static RS_PENDING_RANGE: AtomicU32 = AtomicU32::new(0);
 pub static RS_PENDING_SPLIT: AtomicU32 = AtomicU32::new(0);
+/// v0.4.19: mode-cycle pad presses not yet handled by the home thread.
+pub static RS_PENDING_CYCLE: AtomicU32 = AtomicU32::new(0);
 
 // Edge-detection state, shared by whichever thread polls (only one does at a time: the physics
 // hook while it runs, the home tick otherwise; the poll takes `RS_POLL_LOCK`).
@@ -42,17 +48,22 @@ static RS_POLL_LOCK: AtomicBool = AtomicBool::new(false);
 static RS_HELD: AtomicU8 = AtomicU8::new(0);
 static RS_RANGE_PAD_SINCE: AtomicU64 = AtomicU64::new(0);
 static RS_SPLIT_PAD_SINCE: AtomicU64 = AtomicU64::new(0);
+static RS_CYCLE_PAD_SINCE: AtomicU64 = AtomicU64::new(0);
 static RS_SUPPRESS_RIGHT_UNTIL: AtomicU64 = AtomicU64::new(0);
 static RS_SUPPRESS_DOWN_UNTIL: AtomicU64 = AtomicU64::new(0);
 
 const HELD_RANGE_PAD: u8 = 4;
 const HELD_SPLIT_PAD: u8 = 8;
+const HELD_CYCLE_PAD: u8 = 16;
 
 /// Keyboard defaults: L (range) and K (splitter). Plain keys no other store mod, VIper, the game's
 /// driving keys or Keyboard and Mouse Settings use (Home / Delete / Insert are taken by VR,
 /// Noclip and Epoch).
 pub const DEFAULT_KEY_RANGE: &str = "L";
 pub const DEFAULT_KEY_SPLITTER: &str = "K";
+/// v0.4.19: the `range_mode` action (cycles Off / Range / Splitter / Both). Y: no game driving
+/// key, Keyboard and Mouse Settings binding or store mod default uses it.
+pub const DEFAULT_KEY_CYCLE: &str = "Y";
 
 /// D-pad Left held this long opens the game's vehicle menu, so on D-pad Left the range / splitter
 /// fires on the release of a shorter tap.
@@ -66,6 +77,10 @@ const STEP_MIN: f32 = 0.55;
 const STEP_MAX: f32 = 0.92;
 /// Step used when the box has one forward gear.
 const STEP_SINGLE: f32 = 0.75;
+
+/// v0.4.19: the low range's reduction on every forward gear (a typical 4x4 transfer case is
+/// 2.0 to 2.7:1). Low range: 2.25x the wheel torque, 1 / 2.25 (44%) of the speed at the same revs.
+pub const LOW_RANGE_REDUCTION: f32 = 2.25;
 
 const XINPUT_DPAD_DOWN: u16 = 0x0002;
 const XINPUT_DPAD_LEFT: u16 = 0x0004;
@@ -118,6 +133,19 @@ impl PadButton {
             b = Self::from_u8((b as u8 + 1) % 4);
             if b == Self::Off || (b != other && !(b == Self::DpadDown && dpad_shift_preset)) {
                 return b;
+            }
+        }
+        Self::Off
+    }
+
+    /// v0.4.19: the next choice for the mode-cycle button, skipping the range and splitter
+    /// buttons and D-pad Down while the shift preset is D-pad Up / Down.
+    pub fn next_avoiding(self, a: Self, b: Self, dpad_shift_preset: bool) -> Self {
+        let mut c = self;
+        for _ in 0..4 {
+            c = Self::from_u8((c as u8 + 1) % 4);
+            if c == Self::Off || (c != a && c != b && !(c == Self::DpadDown && dpad_shift_preset)) {
+                return c;
             }
         }
         Self::Off
@@ -178,29 +206,18 @@ pub fn gear_step(r_first: f32, r_top: f32, top_gear: i32) -> f32 {
     libm_powf(span, 1.0 / (top_gear - 1) as f32).clamp(STEP_MIN, STEP_MAX)
 }
 
-/// The multiplier on the effective gear ratio for a forward gear: 1.0 in low range with the split
-/// low (and whenever the feature is off), smaller (taller gearing) in high range and / or with the
-/// split high.
+/// The multiplier on the effective gear ratio for a forward gear: 1.0 in high range with the split
+/// low (and whenever the feature is off), [`LOW_RANGE_REDUCTION`] in low range (shorter gearing),
+/// times the half step (taller) with the split high.
 pub fn ratio_factor(r_first: f32, r_top: f32, top_gear: i32, mode: u8, high: bool, split: bool) -> f32 {
-    let high = high && (mode & RS_RANGE) != 0;
+    let low = !high && (mode & RS_RANGE) != 0;
     let split = split && (mode & RS_SPLIT) != 0;
-    if !high && !split {
-        return 1.0;
-    }
-    let step = gear_step(r_first, r_top, top_gear);
     let mut f = 1.0;
-    if high {
-        // Gear k in high range = gear k * (whole spread of the low range) * one more step, so H1
-        // continues one step above the top low gear.
-        let spread = if top_gear >= 2 && r_first > 0.0 && r_top > 0.0 && r_top < r_first {
-            r_top / r_first
-        } else {
-            1.0
-        };
-        f *= (spread * step).clamp(0.05, 0.95);
+    if low {
+        f *= LOW_RANGE_REDUCTION;
     }
     if split {
-        f *= sqrt_f32(step);
+        f *= sqrt_f32(gear_step(r_first, r_top, top_gear));
     }
     f
 }
@@ -302,11 +319,12 @@ fn poll_locked(
     game_down: bool,
 ) -> Suppress {
     let mode = RS_MODE.load(Ordering::Relaxed);
-    if mode == 0 || auto_mode || blocked {
+    if blocked {
         // Forget held state so a button held into / out of a menu never fires on release.
         RS_HELD.store(0, Ordering::Relaxed);
         RS_RANGE_PAD_SINCE.store(0, Ordering::Relaxed);
         RS_SPLIT_PAD_SINCE.store(0, Ordering::Relaxed);
+        RS_CYCLE_PAD_SINCE.store(0, Ordering::Relaxed);
         return Suppress::default();
     }
     let pad_down = |b: PadButton| -> bool {
@@ -319,7 +337,19 @@ fn poll_locked(
         }
     };
 
+    let range_pad = PadButton::from_u8(RS_RANGE_PAD.load(Ordering::Relaxed));
+    let split_pad = PadButton::from_u8(RS_SPLIT_PAD.load(Ordering::Relaxed));
+    let cycle_pad = PadButton::from_u8(RS_CYCLE_PAD.load(Ordering::Relaxed));
+    // v0.4.19: the mode-cycle button works with the feature off too (Off -> Range), never on the
+    // range or splitter button.
+    let cycle_pad_down = cycle_pad != range_pad && cycle_pad != split_pad && pad_down(cycle_pad);
+
     let mut held = RS_HELD.load(Ordering::Relaxed);
+    if mode == 0 || auto_mode {
+        held &= !(HELD_RANGE_PAD | HELD_SPLIT_PAD);
+        RS_RANGE_PAD_SINCE.store(0, Ordering::Relaxed);
+        RS_SPLIT_PAD_SINCE.store(0, Ordering::Relaxed);
+    }
     let mut edge = |bit: u8, down: bool, since: &AtomicU64, tap_only: bool| -> bool {
         let mut prev = (held & bit) != 0;
         let mut s = since.load(Ordering::Relaxed);
@@ -333,10 +363,12 @@ fn poll_locked(
         fired
     };
 
-    let range_pad = PadButton::from_u8(RS_RANGE_PAD.load(Ordering::Relaxed));
-    let split_pad = PadButton::from_u8(RS_SPLIT_PAD.load(Ordering::Relaxed));
-    let range_on = (mode & RS_RANGE) != 0;
-    let split_on = (mode & RS_SPLIT) != 0;
+    let cycle_btn = edge(HELD_CYCLE_PAD, cycle_pad_down, &RS_CYCLE_PAD_SINCE, cycle_pad.tap_only());
+    if cycle_btn {
+        RS_PENDING_CYCLE.fetch_add(1, Ordering::AcqRel);
+    }
+    let range_on = (mode & RS_RANGE) != 0 && !auto_mode;
+    let split_on = (mode & RS_SPLIT) != 0 && !auto_mode;
 
     let range_pad_down = range_on && pad_down(range_pad);
     let split_pad_down = split_on && split_pad != range_pad && pad_down(split_pad);
@@ -352,7 +384,7 @@ fn poll_locked(
     }
 
     // Block the game's own action of a bound D-pad button while it is held and just after.
-    for (b, down) in [(range_pad, range_pad_down), (split_pad, split_pad_down)] {
+    for (b, down) in [(range_pad, range_pad_down), (split_pad, split_pad_down), (cycle_pad, cycle_pad_down)] {
         if !down {
             continue;
         }
@@ -369,12 +401,13 @@ fn poll_locked(
     }
 }
 
-/// Back to low range, split low (a new car, the feature switched off).
+/// Back to high range (stock gearing), split low (a new car, the feature switched off).
 pub fn reset_box() {
-    RS_HIGH.store(false, Ordering::Relaxed);
+    RS_HIGH.store(true, Ordering::Relaxed);
     RS_SPLIT_HIGH.store(false, Ordering::Relaxed);
     RS_PENDING_RANGE.store(0, Ordering::Relaxed);
     RS_PENDING_SPLIT.store(0, Ordering::Relaxed);
+    RS_PENDING_CYCLE.store(0, Ordering::Relaxed);
 }
 
 /// v0.4.17: a press of the `range` / `splitter` VIper action (keyboard, rebindable in Key
@@ -396,6 +429,8 @@ pub struct FileCfg {
     pub no_clutch: Option<bool>,
     pub range_pad: Option<PadButton>,
     pub split_pad: Option<PadButton>,
+    /// v0.4.19 `mt_range_mode_pad`: the mode-cycle button.
+    pub cycle_pad: Option<PadButton>,
 }
 
 pub fn read_file_cfg(cfg: &Config) -> FileCfg {
@@ -405,6 +440,7 @@ pub fn read_file_cfg(cfg: &Config) -> FileCfg {
         no_clutch: cfg.get_bool("mod.mt_range_without_clutch").and_then(|r| r.ok()),
         range_pad: get("mod.mt_range_pad").and_then(PadButton::parse),
         split_pad: get("mod.mt_splitter_pad").and_then(PadButton::parse),
+        cycle_pad: get("mod.mt_range_mode_pad").and_then(PadButton::parse),
     }
 }
 
@@ -488,36 +524,29 @@ mod tests {
     }
 
     #[test]
-    fn off_and_low_unsplit_keep_the_cars_own_ratios() {
+    fn off_and_high_unsplit_keep_the_cars_own_ratios() {
         for mode in [0, RS_RANGE, RS_SPLIT, RS_BOTH] {
-            assert_eq!(ratio_factor(3.6, 0.8, 6, mode, false, false), 1.0);
+            assert_eq!(ratio_factor(3.6, 0.8, 6, mode, true, false), 1.0);
         }
-        // High / split flags left set while the feature (or that part) is off change nothing.
-        assert_eq!(ratio_factor(3.6, 0.8, 6, 0, true, true), 1.0);
-        assert_eq!(ratio_factor(3.6, 0.8, 6, RS_SPLIT, true, false), 1.0);
-        assert_eq!(ratio_factor(3.6, 0.8, 6, RS_RANGE, false, true), 1.0);
+        // Low / split flags left set while the feature (or that part) is off change nothing.
+        assert_eq!(ratio_factor(3.6, 0.8, 6, 0, false, true), 1.0);
+        assert_eq!(ratio_factor(3.6, 0.8, 6, RS_SPLIT, false, false), 1.0);
+        assert_eq!(ratio_factor(3.6, 0.8, 6, RS_RANGE, true, true), 1.0);
     }
 
     #[test]
-    fn range_doubles_the_gears_and_high_continues_past_low() {
+    fn high_is_stock_and_low_is_a_reduction_on_every_gear() {
         let r = SIX;
-        // Low range 1..6 then high range 1..6: 12 strictly taller gears in a row.
-        let mut seq = alloc::vec::Vec::new();
-        for high in [false, true] {
-            for g in 1..=6 {
-                seq.push(eff(&r, g, RS_RANGE, high, false));
-            }
+        for g in 1..=6 {
+            // High range = the car's own gear, exactly (0.4.18 bug: high was ~0.17x, barely moved).
+            assert_eq!(eff(&r, g, RS_RANGE, true, false), r[g - 1]);
+            // Low range = the same gear times the reduction: shorter, more torque, lower top speed.
+            let lo = eff(&r, g, RS_RANGE, false, false);
+            assert!((lo / r[g - 1] - LOW_RANGE_REDUCTION).abs() < 1e-6, "gear {g}: {lo}");
         }
-        assert_eq!(seq.len(), 12);
-        for w in seq.windows(2) {
-            assert!(w[1] < w[0], "not taller: {:?}", seq);
-        }
-        // H1 is one average step above L6.
-        let step = gear_step(3.6, 0.8, 6);
-        let h1 = eff(&r, 1, RS_RANGE, true, false);
-        assert!((h1 / 0.8 - step).abs() < 1e-3, "h1={h1} step={step}");
-        // Each high gear keeps the low gear's relative spacing.
-        assert!((eff(&r, 4, RS_RANGE, true, false) / eff(&r, 3, RS_RANGE, true, false) - 1.3 / 1.7).abs() < 1e-5);
+        assert!((2.0..=2.5).contains(&LOW_RANGE_REDUCTION));
+        // Each low gear keeps the stock gear's relative spacing.
+        assert!((eff(&r, 4, RS_RANGE, false, false) / eff(&r, 3, RS_RANGE, false, false) - 1.3 / 1.7).abs() < 1e-5);
     }
 
     #[test]
@@ -530,18 +559,25 @@ mod tests {
             assert!(hi < lo);
             assert!((hi / lo - sqrt_f32(step)).abs() < 1e-5);
         }
-        // With both: L1 L1+ L2 ... L6+ H1 H1+ ... H6+ is 24 positions, taller every time.
-        let mut seq = alloc::vec::Vec::new();
+        // With both, inside either range: 1 1+ 2 2+ ... 6+ is 12 positions, taller every time,
+        // and the low range is the high range times the reduction position for position.
         for high in [false, true] {
+            let mut seq = alloc::vec::Vec::new();
             for g in 1..=6 {
                 for split in [false, true] {
                     seq.push(eff(&r, g, RS_BOTH, high, split));
                 }
             }
+            assert_eq!(seq.len(), 12);
+            for w in seq.windows(2) {
+                assert!(w[1] < w[0], "not taller: {:?}", seq);
+            }
         }
-        assert_eq!(seq.len(), 24);
-        for w in seq.windows(2) {
-            assert!(w[1] < w[0], "not taller: {:?}", seq);
+        for g in 1..=6 {
+            for split in [false, true] {
+                let ratio = eff(&r, g, RS_BOTH, false, split) / eff(&r, g, RS_BOTH, true, split);
+                assert!((ratio - LOW_RANGE_REDUCTION).abs() < 1e-5);
+            }
         }
     }
 
@@ -565,6 +601,8 @@ mod tests {
             assert!(s.is_finite() && (STEP_MIN..=STEP_MAX).contains(&s), "{a} {b} {n} -> {s}");
             let f = ratio_factor(a, b, n, RS_BOTH, true, true);
             assert!(f.is_finite() && f > 0.0 && f < 1.0, "{a} {b} {n} -> {f}");
+            let f = ratio_factor(a, b, n, RS_BOTH, false, true);
+            assert!(f.is_finite() && f > 1.0 && f < LOW_RANGE_REDUCTION, "{a} {b} {n} -> {f}");
         }
         // A wide 2-speed: the step is clamped so the split stays a half step.
         assert_eq!(gear_step(4.0, 0.5, 2), STEP_MIN);
@@ -623,6 +661,43 @@ mod tests {
     }
 
     #[test]
+    fn cycle_button_skips_range_and_splitter_buttons() {
+        use PadButton::*;
+        // Defaults (range Left, splitter Right): Off -> Down -> Off.
+        assert_eq!(Off.next_avoiding(DpadLeft, DpadRight, false), DpadDown);
+        assert_eq!(DpadDown.next_avoiding(DpadLeft, DpadRight, false), Off);
+        // D-pad Up / Down shift preset: Down is taken too, so only Off.
+        assert_eq!(Off.next_avoiding(DpadLeft, DpadRight, true), Off);
+        // Splitter button off: Right is free.
+        assert_eq!(Off.next_avoiding(DpadLeft, Off, true), DpadRight);
+    }
+
+    #[test]
+    fn cycle_pad_queues_a_press_with_the_feature_off() {
+        const DOWN: u16 = XINPUT_DPAD_DOWN;
+        RS_MODE.store(0, Ordering::Relaxed);
+        RS_CYCLE_PAD.store(PadButton::DpadDown as u8, Ordering::Relaxed);
+        RS_PENDING_CYCLE.store(0, Ordering::Relaxed);
+        RS_PENDING_RANGE.store(0, Ordering::Relaxed);
+        RS_HELD.store(0, Ordering::Relaxed);
+        let sup = poll(10_000, false, false, false, DOWN, false, false, false);
+        assert!(sup.down, "the game's D-pad Down is blocked while the cycle button is held");
+        poll(10_050, false, false, false, DOWN, false, false, false);
+        poll(10_100, false, false, false, 0, false, false, false);
+        assert_eq!(RS_PENDING_CYCLE.load(Ordering::Relaxed), 1);
+        // Inside a menu nothing is queued.
+        poll(20_000, true, false, false, DOWN, false, false, false);
+        assert_eq!(RS_PENDING_CYCLE.load(Ordering::Relaxed), 1);
+        // With the D-pad Up / Down shift preset, D-pad Down never cycles.
+        RS_HELD.store(0, Ordering::Relaxed);
+        poll(30_000, false, false, true, DOWN, false, false, false);
+        assert_eq!(RS_PENDING_CYCLE.load(Ordering::Relaxed), 1);
+        RS_CYCLE_PAD.store(0, Ordering::Relaxed);
+        RS_PENDING_CYCLE.store(0, Ordering::Relaxed);
+        RS_HELD.store(0, Ordering::Relaxed);
+    }
+
+    #[test]
     fn modes_cycle_and_parse() {
         assert_eq!(next_mode(0), RS_RANGE);
         assert_eq!(next_mode(RS_RANGE), RS_SPLIT);
@@ -637,13 +712,14 @@ mod tests {
     #[test]
     fn file_config_reads_settings() {
         let (cfg, _) = Config::parse(
-            "[keys]\nrange = \"Home, Insert\"\nsplitter = \"Shift+Delete\"\n[mod]\nmt_range_splitter = both\nmt_range_without_clutch = true\nmt_range_pad = \"D-Pad Down\"\nmt_splitter_pad = off\n",
+            "[keys]\nrange = \"Home, Insert\"\nsplitter = \"Shift+Delete\"\n[mod]\nmt_range_splitter = both\nmt_range_without_clutch = true\nmt_range_pad = \"D-Pad Down\"\nmt_splitter_pad = off\nmt_range_mode_pad = down\n",
         );
         let f = read_file_cfg(&cfg);
         assert_eq!(f.mode, Some(RS_BOTH));
         assert_eq!(f.no_clutch, Some(true));
         assert_eq!(f.range_pad, Some(PadButton::DpadDown));
         assert_eq!(f.split_pad, Some(PadButton::Off));
+        assert_eq!(f.cycle_pad, Some(PadButton::DpadDown));
         let (empty, _) = Config::parse("");
         assert_eq!(read_file_cfg(&empty), FileCfg::default());
     }
