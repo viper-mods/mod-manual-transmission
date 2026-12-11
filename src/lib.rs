@@ -4580,6 +4580,14 @@ fn check_ground_vehicle(
     ground_vehicle_check(g, me, veh, st).ok()
 }
 
+/// v0.4.18: whether the player can drive. The game's death state is 0 at good health and 1 or 2 in
+/// its low-health bands (hurt, still alive and driving: measured, 200 max health reads 1 at 45 and
+/// 30, 2 at 10 and 3). Before 0.4.18 only 0 counted, so a game loaded with the player hurt (a save
+/// that starts at low health) left every car to the game until the health came back up.
+fn player_alive(s: DeathState) -> bool {
+    matches!(s, DeathState::Alive | DeathState::Other(1) | DeathState::Other(2))
+}
+
 /// v0.4.17: [`check_ground_vehicle`] with the reason a vehicle is left to the game (for the log).
 fn ground_vehicle_check(
     g: &Game<'_>,
@@ -4588,8 +4596,8 @@ fn ground_vehicle_check(
     st: &mut State,
 ) -> core::result::Result<TransInfo, &'static str> {
     match me.death_state() {
-        Ok(DeathState::Alive) => {}
-        Ok(_) => return Err("the player is dying or dead"),
+        Ok(s) if player_alive(s) => {}
+        Ok(_) => return Err("the player is down, dying or dead"),
         Err(_) => return Err("the player's death state can't be read"),
     }
     if g.cutscene_active() {
@@ -6256,7 +6264,7 @@ fn simulation_tick(g: &Game<'_>, state: &Rc<RefCell<State>>) -> Result<Flow> {
     let Some(info) = info else {
         // A cutscene or death is not "left running": forget the pending gear. (During the exit
         // animation the player can briefly stop being the driver; that keeps it.)
-        if g.cutscene_active() || me.death_state().ok() != Some(DeathState::Alive) {
+        if g.cutscene_active() || !me.death_state().is_ok_and(player_alive) {
             st.last_driven = None;
         }
         st.hide_hud(g);

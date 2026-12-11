@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.4.18
+
+- **Fixed: Manual Transmission didn't start when the game loaded with the player hurt** (no HUD,
+  stock gearbox, and switching it off and on in the menu didn't help). The mod only drove while
+  the game reported the player as fully healthy; at low health the game reports a "hurt" state
+  (still alive and driving), and the mod read that as dying and left every car to the game until
+  the health came back up (for example after loading another save). Hurt now counts as alive
+  (measured in game: with 200 max health the game reports hurt from about 45 down, badly hurt
+  around 10, and the mod now drives through both); the mod still lets go when the
+  player is downed, dying or dead. This check is as old as the mod (0.4.16 had it too); 0.4.17's
+  new log line is what showed it ("left to the game: the player is dying or dead").
+- Nothing else changed: same code and VIper build as 0.4.17.
+
 ## v0.4.17
 
 - **Fixed: 0.4.15 crashed the game on the first gear change** (access violation a few seconds
