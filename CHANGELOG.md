@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.4.14
+
+- **L3 + R3 is now a hold.** Hold both sticks in for about 0.6 s to open or close the menu. A
+  short L3 + R3 is left to the game (focus mode), and once the hold fires, the game's controls
+  stay blocked until both sticks are let go, so focus mode no longer toggles with the menu. The
+  time can be changed with `pad_menu_hold_ms` under `[viper]`.
+- **No more double inputs in the menu.** One press of a button or key now does one thing, also
+  with a DualSense under LARP and with the keyboard (Backspace / Enter / arrows no longer count
+  again through LARP's keyboard pad, which could close the menu or trigger a second option).
+- Built on VIper ac1a9aae.
+
 ## v0.4.13
 
 - **L3 + R3 opens the menu again next to other mods.** With mods built on an older VIper (for
