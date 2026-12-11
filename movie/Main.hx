@@ -39,7 +39,14 @@ class TachometerHud extends Sprite {
 
 	var font:String;
 	var panel:Sprite;
+	// The gear readout: one field per label length, built once with a fixed size (v0.4.17). Never
+	// read `defaultTextFormat` after construction: the game's Scaleform dereferences null in that
+	// getter (0.4.15 resized the field through it on the first gear change and crashed the game).
+	// Only `.text`, `.textColor` and `.visible` change at run time.
 	var gearText:TextField;
+	var gearFields:Array<TextField>;
+	var gearSlot:Int = 0;
+	static var GEAR_SIZES:Array<Int> = [62, 46, 34];
 	var speedText:TextField;
 	var unitText:TextField;
 	var rpmText:TextField;
@@ -137,14 +144,20 @@ class TachometerHud extends Sprite {
 		barTip.visible = false;
 		panel.addChild(barTip);
 
-		// Large bold Gear readout
-		gearText = makeText(62, 0xFFFFFF, TextFormatAlign.CENTER);
-		gearText.x = 6;
-		gearText.y = 12;
-		gearText.width = 86;
-		gearText.height = 76;
-		gearText.text = "N";
-		panel.addChild(gearText);
+		// Large bold Gear readout: 62 for "4", 46 for "L4" / "4+", 34 for "H4+" (range / splitter).
+		gearFields = [];
+		for (size in GEAR_SIZES) {
+			var t = makeText(size, 0xFFFFFF, TextFormatAlign.CENTER);
+			t.x = 6;
+			t.y = 12 + (62 - size) * 0.6;
+			t.width = 86;
+			t.height = 76;
+			t.text = "N";
+			t.visible = gearFields.length == 0;
+			panel.addChild(t);
+			gearFields.push(t);
+		}
+		gearText = gearFields[0];
 
 		// Speed numeric readout
 		speedText = makeText(40, 0xFFFFFF, TextFormatAlign.RIGHT);
@@ -236,6 +249,33 @@ class TachometerHud extends Sprite {
 		t.selectable = false;
 		t.defaultTextFormat = new TextFormat(font, size, color, null, null, null, null, null, align);
 		return t;
+	}
+
+	static inline function gearSlotOf(gear:String):Int {
+		return gear.length <= 1 ? 0 : (gear.length == 2 ? 1 : 2);
+	}
+
+	/**
+	 * Shows `gear`. A label of another length moves to its own pre-built field (visibility only, no
+	 * format change) and only when `canSwitch` (the home-thread `update`); the physics-thread
+	 * `setLive` leaves such a label for the next `update`, a frame later.
+	 */
+	function setGear(gear:String, canSwitch:Bool) {
+		if (gear == lastGearStr) return;
+		var slot = gearSlotOf(gear);
+		if (slot != gearSlot) {
+			if (!canSwitch) return;
+			var next = gearFields[slot];
+			next.text = gear;
+			next.textColor = lastGearColor;
+			next.visible = true;
+			gearText.visible = false;
+			gearText = next;
+			gearSlot = slot;
+		} else {
+			gearText.text = gear;
+		}
+		lastGearStr = gear;
 	}
 
 	function applyStatus(status:Int) {
@@ -377,21 +417,22 @@ class TachometerHud extends Sprite {
 
 	/**
 	 * Lightweight 60 Hz live update called from the physics hook:
-	 *   gear: "R", "N", "1".."8"
+	 *   gear: "R", "N", "1".."8" (also "L3", "H5", "4+", "H4+" with the range box / splitter)
 	 *   rpmRatio: 0.0..1.0
 	 *   rpmValue: integer RPM (e.g. 4200)
 	 *   speed: integer speed (MPH or KM/H)
 	 */
 	@:keep public function setLive(gear:String, rpmRatio:Float, rpmValue:Int, speed:Int):Bool {
+		return live(gear, rpmRatio, rpmValue, speed, false);
+	}
+
+	function live(gear:String, rpmRatio:Float, rpmValue:Int, speed:Int, canSwitch:Bool):Bool {
 		if (gear == null) gear = "N";
 		var r = Math.isFinite(rpmRatio) ? clamp01(rpmRatio) : 0.0;
 		targetRpmRatio = r;
 		lastRedline = r >= 0.86 && lastStatus != 2;
 
-		if (gear != lastGearStr) {
-			lastGearStr = gear;
-			gearText.text = gear;
-		}
+		setGear(gear, canSwitch);
 		applyGearColor();
 
 		var spdStr = Std.string(speed < 0 ? 0 : speed);
@@ -409,7 +450,7 @@ class TachometerHud extends Sprite {
 
 	/**
 	 * Full authoritative HUD readout update.
-	 *   gear: "R", "N", "1".."8"
+	 *   gear: "R", "N", "1".."8" (also "L3", "H5", "4+", "H4+" with the range box / splitter)
 	 *   rpmRatio: 0.0..1.0
 	 *   rpmValue: integer RPM (e.g. 4200)
 	 *   speed: integer speed (MPH or KM/H)
@@ -423,13 +464,18 @@ class TachometerHud extends Sprite {
 			unitText.text = unit;
 		}
 		applyStatus(status);
-		setLive(gear, rpmRatio, rpmValue, speed);
+		live(gear, rpmRatio, rpmValue, speed, true);
 		if (snapNextFrame) {
 			displayRpmRatio = targetRpmRatio;
 			snapNextFrame = false;
 			applyRpmBar(displayRpmRatio, false);
 		}
 		return true;
+	}
+
+	/** The gear readout as shown (`"L3 46 v"`: text, font size, visible): a read-only check for tests. */
+	@:keep public function shown():String {
+		return gearText.text + " " + Std.string(GEAR_SIZES[gearSlot]) + (panel.visible && gearText.visible ? " v" : " h");
 	}
 
 	@:keep public function setVisible(on:Bool):Bool {
@@ -451,5 +497,6 @@ class Main {
 		root.setLive = hud.setLive;
 		root.setVisible = hud.setVisible;
 		root.setLayout = hud.setLayout;
+		root.shown = hud.shown;
 	}
 }

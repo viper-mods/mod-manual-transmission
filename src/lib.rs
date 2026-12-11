@@ -51,6 +51,7 @@ use viper_rt::sys;
 use viper_rt::ui::{self, Arg as MovieArg};
 
 mod probe;
+mod range;
 
 viper::register!(register);
 
@@ -636,6 +637,10 @@ enum Item {
     SmokeIntensity,
     ProbeControls,
     Status,
+    RangeSplit,
+    RangeNoClutch,
+    RangePad,
+    SplitPad,
 }
 
 /// The group pages listed on the main page, in order: `(page, title)`.
@@ -660,6 +665,8 @@ fn page_items(page: u32) -> &'static [Item] {
             Item::ShiftThrottleCut,
             Item::EngineBraking,
             Item::KbPreset,
+            Item::RangeSplit,
+            Item::RangeNoClutch,
         ],
         PAGE_CLUTCH => &[
             Item::ClutchMode,
@@ -668,7 +675,7 @@ fn page_items(page: u32) -> &'static [Item] {
             Item::LaunchBite,
             Item::StallEngine,
         ],
-        PAGE_CONTROLLER => &[Item::CtrlPreset, Item::CtrlClutch],
+        PAGE_CONTROLLER => &[Item::CtrlPreset, Item::CtrlClutch, Item::RangePad, Item::SplitPad],
         PAGE_SOUND => &[Item::FreeRevPops, Item::RollCoal, Item::SmokeIntensity],
         PAGE_HUD => &[Item::ShowHud, Item::SpeedUnits],
         PAGE_DEBUG => &[Item::ResetNeutral, Item::ProbeControls, Item::Status],
@@ -867,6 +874,38 @@ fn disable_veh_light_and_radio_conflicts_raw(ctx: SuppressCtx) {
     suppress_raw(ctx, CTRL_VEH_ROOF);
     suppress_raw(ctx, CTRL_VEH_NEXT_RADIO);
     suppress_raw(ctx, CTRL_VEH_PREV_RADIO);
+}
+
+/// v0.4.15: polls the range / splitter pad buttons (presses are queued for
+/// `simulation_tick`) and blocks the game's own action of a bound D-pad button while it is held
+/// and just after (Right / Down: radio, lights, the HUD action). D-pad Left is never blocked and
+/// fires on the release of a short tap, so holding it still opens the vehicle menu.
+fn poll_range_split_raw(now_ms: u64, auto_mode: bool, preset: ControllerPreset, buttons: u16) {
+    if auto_mode || range::RS_MODE.load(Ordering::Relaxed) == 0 {
+        range::poll(now_ms, false, auto_mode, false, 0, false, false, false);
+        return;
+    }
+    let sup = range::poll(
+        now_ms,
+        false,
+        false,
+        preset == ControllerPreset::DpadUpDown,
+        buttons,
+        ctrl_active_raw(CTRL_FRONTEND_LEFT),
+        ctrl_active_raw(CTRL_FRONTEND_RIGHT),
+        ctrl_active_raw(CTRL_FRONTEND_DOWN),
+    );
+    // Same lists as the D-pad shift preset; never the vehicle menu (D-pad Left is never blocked).
+    if sup.right || sup.down {
+        disable_control_raw(CTRL_VEH_HEADLIGHT);
+        disable_control_raw(CTRL_VEH_ROOF);
+        disable_control_raw(CTRL_VEH_NEXT_RADIO);
+        disable_control_raw(CTRL_VEH_PREV_RADIO);
+    }
+    if sup.down {
+        disable_control_raw(CTRL_HUD_SPECIAL);
+        disable_control_raw(CTRL_VEH_RADIO_WHEEL);
+    }
 }
 
 /// While armed, the LB/RB shift preset sits on the drive-by aim/fire buttons, so it pauses
@@ -1159,10 +1198,18 @@ unsafe fn publish_live_hud_from_physics(now_ms: u64, trans_idle_omega: f32, tran
 
     // v0.4.1: Automatic mode shows the selector (P R N D 2 1), not the box's current gear, so the
     // 60 Hz push no longer overwrites `D` with 1-2-3-4 (it looked like the selector ran by itself).
+    let mut label_buf = [0u8; 4];
     let gear_str = if HOOK_AUTO_MODE.load(Ordering::Relaxed) {
         AutoSel::from_u8(HOOK_AUTO_SEL.load(Ordering::Relaxed)).label()
     } else {
-        gear_label(HOOK_LOGICAL_GEAR.load(Ordering::Relaxed).clamp(-1, 8) as i8)
+        // v0.4.15: "L3" / "H5" / "4+" with the range box / splitter on (plain gears otherwise).
+        range::gear_label_into(
+            &mut label_buf,
+            HOOK_LOGICAL_GEAR.load(Ordering::Relaxed).clamp(-1, 8) as i8,
+            range::RS_MODE.load(Ordering::Relaxed),
+            range::RS_HIGH.load(Ordering::Relaxed),
+            range::RS_SPLIT_HIGH.load(Ordering::Relaxed),
+        )
     };
     let rpm_int = (((rpm_val.max(0.0) + 25.0) as i32) / 50) * 50;
     let units = SpeedUnits::from_i64(HOOK_HUD_SPEED_UNITS.load(Ordering::Relaxed) as i64);
@@ -1258,6 +1305,7 @@ fn poll_controls_from_physics(now_ms: u64, mut mode: u8) -> PhysicsInputSnapshot
 
     // Never interfere with controller navigation while any VIper mod menu is open.
     if bus::any_menu_blocking(now_ms) {
+        range::poll(now_ms, true, false, false, 0, false, false, false);
         HOOK_CTRL_PREV_UP.store(false, Ordering::Relaxed);
         HOOK_CTRL_PREV_DOWN.store(false, Ordering::Relaxed);
         HOOK_CTRL_UP_SINCE.store(0, Ordering::Relaxed);
@@ -1452,6 +1500,9 @@ fn poll_controls_from_physics(now_ms: u64, mut mode: u8) -> PhysicsInputSnapshot
 
     // Continuously suppress conflicting in-vehicle actions at 60 Hz (`also_related = false`).
     suppress_controller_conflicts_raw(preset, suppress_up, suppress_down, clutch_cfg, suppress_ctx);
+
+    // v0.4.15: range box / splitter keys and pad buttons (presses queued for `simulation_tick`).
+    poll_range_split_raw(now_ms, auto_mode, cfg_preset, pad_state.buttons);
 
     // Queue rising-edge shift for `simulation_tick` AND apply immediately to physics atomics (< 16 ms!).
     if up_edge || down_edge {
@@ -2148,7 +2199,30 @@ extern "C" fn hooked_transmission_update(
             if plausible(ratios_ptr) {
                 let ratio = engine::rd::<f32>(ratios_ptr + (g_idx as usize) * 4);
                 let final_drive = engine::rd::<f32>(trans + TRANS_FINAL_DRIVE_OFF);
-                let eff = ratio * final_drive;
+                // v0.4.15: range box / splitter, one multiplier on the forward gear's ratio
+                // (1.0 with the feature off, in low range with the split low, and in Reverse).
+                let rs_mode = range::RS_MODE.load(Ordering::Relaxed);
+                let rs_factor = if rs_mode != 0
+                    && !HOOK_IS_REVERSE.load(Ordering::Relaxed)
+                    && !HOOK_AUTO_MODE.load(Ordering::Relaxed)
+                {
+                    let first_fwd = HOOK_FIRST_FWD_IDX.load(Ordering::Relaxed).clamp(0, max_idx);
+                    let top = HOOK_TOP_GEAR.load(Ordering::Relaxed).clamp(1, 8);
+                    let top_idx = (first_fwd + top - 1).clamp(first_fwd, max_idx);
+                    let r_first = engine::rd::<f32>(ratios_ptr + (first_fwd as usize) * 4);
+                    let r_top = engine::rd::<f32>(ratios_ptr + (top_idx as usize) * 4);
+                    range::ratio_factor(
+                        r_first,
+                        r_top,
+                        top_idx - first_fwd + 1,
+                        rs_mode,
+                        range::RS_HIGH.load(Ordering::Relaxed),
+                        range::RS_SPLIT_HIGH.load(Ordering::Relaxed),
+                    )
+                } else {
+                    1.0
+                };
+                let eff = ratio * final_drive * rs_factor;
                 if eff.is_finite() && eff.abs() > 1e-4 {
                     engine::wr::<f32>(trans + TRANS_EFF_RATIO_OFF, eff);
                 }
@@ -3094,6 +3168,8 @@ fn seed_missing_keybindings_toml(existing: &str) -> Option<String> {
         ("keys.clutch", DEFAULT_KEY_CLUTCH),
         ("keys.neutral", DEFAULT_KEY_NEUTRAL),
         ("keys.transmission_mode", DEFAULT_KEY_TRANS_MODE),
+        ("keys.range", range::DEFAULT_KEY_RANGE),
+        ("keys.splitter", range::DEFAULT_KEY_SPLITTER),
     ] {
         if cfg.get(k).is_none() {
             cfg.set(k, default_val);
@@ -3101,6 +3177,22 @@ fn seed_missing_keybindings_toml(existing: &str) -> Option<String> {
         }
     }
     changed.then(|| cfg.to_toml())
+}
+
+/// The mod's settings as the runtime merges them: the embedded config, then
+/// `mods\viper_manual_transmission.toml`, then `viper.toml` (later wins).
+fn read_merged_config() -> Config {
+    let (mut cfg, _) = Config::parse(core::str::from_utf8(link::config_text()).unwrap_or(""));
+    let dir = sys::exe_dir();
+    for name in ["mods\\viper_manual_transmission.toml", "viper.toml"] {
+        if let Some(text) = sys::read_file(&sys::WidePath::join(&[&dir], name), 64 * 1024) {
+            if let Ok(s) = core::str::from_utf8(&text) {
+                let (file_cfg, _) = Config::parse(s);
+                cfg.merge(file_cfg);
+            }
+        }
+    }
+    cfg
 }
 
 fn parent_wide_dir(dir: &[u16]) -> Option<Vec<u16>> {
@@ -3561,22 +3653,6 @@ fn is_excluded_model_label(label_lower: &str) -> bool {
     EXCLUDE_KEYWORDS.iter().any(|kw| label_lower.contains(kw))
 }
 
-fn gear_label(gear: i8) -> &'static str {
-    match gear {
-        -1 => "R",
-        0 => "N",
-        1 => "1",
-        2 => "2",
-        3 => "3",
-        4 => "4",
-        5 => "5",
-        6 => "6",
-        7 => "7",
-        8 => "8",
-        _ => "N",
-    }
-}
-
 /// Manual gears vs automatic selector (v0.4.0).
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(test, derive(Debug))]
@@ -3800,6 +3876,16 @@ struct State {
     pending_notice: Option<&'static str>,
     trans_mode: TransMode,
     start_gear: StartGear,
+    /// v0.4.15: range box / splitter (`range::RS_*` bits), range change without the clutch, and
+    /// the pad buttons. Mirrored in the `range::RS_*` atomics by `publish_range_settings`.
+    range_mode: u8,
+    range_no_clutch: bool,
+    range_pad: range::PadButton,
+    split_pad: range::PadButton,
+    /// The range / splitter values the config files held at the last check (file changes apply,
+    /// unchanged files never undo a menu change), and when the files were last read.
+    range_file_cfg: Option<range::FileCfg>,
+    range_cfg_checked_ms: u64,
 
     // Runtime drivetrain state
     auto_sel: AutoSel,
@@ -3865,7 +3951,7 @@ struct State {
     hud_visible: bool,
     last_ui_size: (f32, f32),
     last_hud_ms: u64,
-    last_hud_state: Option<(i8, i32, i32, i32, u8, i32)>,
+    last_hud_state: Option<(i32, i32, i32, i32, u8, i32)>,
 
     // Scheduler handle
     tick_task: Option<TaskId>,
@@ -3896,6 +3982,12 @@ impl State {
             pending_notice: None,
             trans_mode: TransMode::Manual,
             start_gear: StartGear::Neutral,
+            range_mode: 0,
+            range_no_clutch: false,
+            range_pad: range::PadButton::DpadLeft,
+            split_pad: range::PadButton::DpadRight,
+            range_file_cfg: None,
+            range_cfg_checked_ms: 0,
             auto_sel: AutoSel::N,
             remembered: BTreeMap::new(),
             pending_exit: None,
@@ -4012,6 +4104,71 @@ impl State {
         self.trans_mode = TransMode::from_i64(s.get_i64("mt.trans_mode").unwrap_or(0));
         HOOK_AUTO_MODE.store(self.trans_mode == TransMode::Automatic, Ordering::Relaxed);
         self.start_gear = StartGear::from_i64(s.get_i64("mt.start_gear").unwrap_or(0));
+        self.range_mode = (s.get_i64("mt.range_splitter").unwrap_or(0).clamp(0, 3)) as u8;
+        self.range_no_clutch = s.get_bool("mt.range_without_clutch").unwrap_or(false);
+        self.range_pad = s
+            .get_i64("mt.range_pad")
+            .map_or(range::PadButton::DpadLeft, |v| range::PadButton::from_u8(v.clamp(0, 3) as u8));
+        self.split_pad = s
+            .get_i64("mt.splitter_pad")
+            .map_or(range::PadButton::DpadRight, |v| range::PadButton::from_u8(v.clamp(0, 3) as u8));
+        self.publish_range_settings();
+    }
+
+    /// v0.4.15: mirrors the range / splitter settings into the atomics the physics hook reads.
+    fn publish_range_settings(&self) {
+        range::RS_MODE.store(self.range_mode, Ordering::Relaxed);
+        range::RS_NO_CLUTCH.store(self.range_no_clutch, Ordering::Relaxed);
+        range::RS_RANGE_PAD.store(self.range_pad as u8, Ordering::Relaxed);
+        range::RS_SPLIT_PAD.store(self.split_pad as u8, Ordering::Relaxed);
+        if self.range_mode & range::RS_RANGE == 0 {
+            range::RS_HIGH.store(false, Ordering::Relaxed);
+        }
+        if self.range_mode & range::RS_SPLIT == 0 {
+            range::RS_SPLIT_HIGH.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// v0.4.15: re-reads the config files (the mod's toml and `viper.toml`) every 2 s: a range /
+    /// splitter setting follows a file value when that value changed (or on the first read), so a
+    /// menu change stays until the file is edited. (The keys are VIper actions, bound by VIper.)
+    fn reload_range_config(&mut self, g: &Game<'_>, now: u64) {
+        if self.range_cfg_checked_ms != 0 && now.saturating_sub(self.range_cfg_checked_ms) < 2000 {
+            return;
+        }
+        self.range_cfg_checked_ms = now;
+        let f = range::read_file_cfg(&read_merged_config());
+        let last = self.range_file_cfg.unwrap_or_default();
+        let first = self.range_file_cfg.is_none();
+        let mut changed = false;
+        if let Some(v) = f.mode.filter(|&v| first || last.mode != Some(v)) {
+            changed |= self.range_mode != v;
+            self.range_mode = v;
+        }
+        if let Some(v) = f.no_clutch.filter(|&v| first || last.no_clutch != Some(v)) {
+            changed |= self.range_no_clutch != v;
+            self.range_no_clutch = v;
+        }
+        if let Some(v) = f.range_pad.filter(|&v| first || last.range_pad != Some(v)) {
+            changed |= self.range_pad != v;
+            self.range_pad = v;
+        }
+        if let Some(v) = f.split_pad.filter(|&v| first || last.split_pad != Some(v)) {
+            changed |= self.split_pad != v;
+            self.split_pad = v;
+        }
+        self.range_file_cfg = Some(f);
+        if changed {
+            viper::log!(
+                "manual-transmission: range / splitter from config: {}, without clutch {}, pad {} / {}",
+                range::mode_label(self.range_mode),
+                self.range_no_clutch,
+                self.range_pad.label(),
+                self.split_pad.label()
+            );
+            self.publish_range_settings();
+            self.save(g);
+        }
     }
 
     fn save(&self, g: &Game<'_>) {
@@ -4036,6 +4193,10 @@ impl State {
         let _ = s.set("mt.ctrl_clutch", self.ctrl_clutch as i64);
         let _ = s.set("mt.trans_mode", self.trans_mode as i64);
         let _ = s.set("mt.start_gear", self.start_gear as i64);
+        let _ = s.set("mt.range_splitter", self.range_mode as i64);
+        let _ = s.set("mt.range_without_clutch", self.range_no_clutch);
+        let _ = s.set("mt.range_pad", self.range_pad as i64);
+        let _ = s.set("mt.splitter_pad", self.split_pad as i64);
     }
 
     fn ensure_model_cache(&mut self, g: &Game<'_>) {
@@ -4050,23 +4211,7 @@ impl State {
     }
 
     fn load_keybindings(&mut self) {
-        let (mut cfg, _) = Config::parse(core::str::from_utf8(link::config_text()).unwrap_or(""));
-        let dir = sys::exe_dir();
-        if let Some(text) = sys::read_file(
-            &sys::WidePath::join(&[&dir], "mods\\viper_manual_transmission.toml"),
-            64 * 1024,
-        ) {
-            if let Ok(s) = core::str::from_utf8(&text) {
-                let (file_cfg, _) = Config::parse(s);
-                cfg.merge(file_cfg);
-            }
-        }
-        if let Some(text) = sys::read_file(&sys::WidePath::join(&[&dir], "viper.toml"), 64 * 1024) {
-            if let Ok(s) = core::str::from_utf8(&text) {
-                let (file_cfg, _) = Config::parse(s);
-                cfg.merge(file_cfg);
-            }
-        }
+        let cfg = read_merged_config();
         let parse_chords = |name: &str, default: &[Chord]| -> Vec<Chord> {
             let full = format!("keys.{name}");
             match cfg.get(&full) {
@@ -4255,7 +4400,7 @@ impl State {
                 mv.call(
                     "root.update",
                     &[
-                        MovieArg::Str(gear_str),
+                        MovieArg::Str(&gear_str),
                         MovieArg::Num(rpm_ratio),
                         MovieArg::Int(rpm_int),
                         MovieArg::Int(spd_int),
@@ -4267,6 +4412,13 @@ impl State {
             } else {
                 false
             };
+            // Test builds only (`--features hud-trace`): what the HUD shows after a gear change.
+            #[cfg(feature = "hud-trace")]
+            if u_ok && self.last_hud_state.is_none_or(|prev| prev.0 != gear_code) {
+                if let Ok(ui::Out::Str(shown)) = mv.call("root.shown", &[]) {
+                    viper::log!("manual-transmission: hud-trace sent {gear_str} shows {shown}");
+                }
+            }
             (l_ok, s_ok, u_ok)
         });
 
@@ -4289,11 +4441,18 @@ impl State {
     }
 
     /// Gear text for the HUD: the selector in Automatic mode, the gear in Manual mode.
-    fn hud_gear(&self) -> (i8, &'static str) {
+    /// v0.4.15: with the range box / splitter on, "L3" / "H5" / "4+" (the code changes with every
+    /// label, for the HUD's change check).
+    fn hud_gear(&self) -> (i32, String) {
         if self.is_auto() {
-            (20 + self.auto_sel as i8, self.auto_sel.label())
+            (1000 + self.auto_sel as i32, String::from(self.auto_sel.label()))
         } else {
-            (self.gear, gear_label(self.gear))
+            let high = range::RS_HIGH.load(Ordering::Relaxed);
+            let split = range::RS_SPLIT_HIGH.load(Ordering::Relaxed);
+            let mut buf = [0u8; 4];
+            let label = range::gear_label_into(&mut buf, self.gear, self.range_mode, high, split);
+            let code = (self.gear as i32) * 16 + (self.range_mode as i32) * 4 + (high as i32) * 2 + split as i32;
+            (code, String::from(label))
         }
     }
 
@@ -4373,6 +4532,8 @@ impl State {
 
     fn reset_vehicle_state(&mut self) {
         self.release_active_transmission();
+        // v0.4.15: a new car starts in low range with the split low.
+        range::reset_box();
         self.active_veh = None;
         self.stalled = false;
         self.stall_accum_ms = 0;
@@ -5890,6 +6051,60 @@ fn controller_upkeep(g: &Game<'_>, now: u64) {
     }
 }
 
+/// v0.4.15: applies the queued range / splitter presses. A range change needs the clutch in (or
+/// Neutral, the automatic clutch, or "Range Shift Without Clutch"); a refused one flashes GRIND.
+/// The splitter always shifts. In gear, either gets the short shift throttle cut of an upshift.
+fn apply_range_split_presses(
+    st: &mut State,
+    now: u64,
+    clutch_held: bool,
+    clutch_mode: ClutchMode,
+    auto_mode: bool,
+) {
+    let presses_range = range::RS_PENDING_RANGE.swap(0, Ordering::AcqRel);
+    let presses_split = range::RS_PENDING_SPLIT.swap(0, Ordering::AcqRel);
+    let mode = st.range_mode;
+    if auto_mode || mode == 0 || (presses_range == 0 && presses_split == 0) {
+        return;
+    }
+    let mut changed = false;
+    if mode & range::RS_RANGE != 0 {
+        for _ in 0..presses_range.min(4) {
+            if range::range_shift_allowed(
+                st.range_no_clutch,
+                st.gear,
+                clutch_held,
+                clutch_mode == ClutchMode::Manual,
+            ) {
+                range::RS_HIGH.fetch_xor(true, Ordering::AcqRel);
+                changed = true;
+            } else {
+                st.grind_until = now.saturating_add(GRIND_FLASH_MS);
+                break;
+            }
+        }
+    }
+    if mode & range::RS_SPLIT != 0 {
+        for _ in 0..presses_split.min(4) {
+            range::RS_SPLIT_HIGH.fetch_xor(true, Ordering::AcqRel);
+            changed = true;
+        }
+    }
+    if !changed {
+        return;
+    }
+    if st.gear >= 1 && !clutch_held && should_apply_shift_cut(true, st.shift_throttle_cut) {
+        st.shift_cut_until = now.saturating_add(SHIFT_CUT_MS);
+        HOOK_SHIFT_CUT_UNTIL_MS.store(st.shift_cut_until, Ordering::Relaxed);
+    }
+    viper::log!(
+        "manual-transmission: range {} split {} (gear {})",
+        if range::RS_HIGH.load(Ordering::Relaxed) { "high" } else { "low" },
+        if range::RS_SPLIT_HIGH.load(Ordering::Relaxed) { "high" } else { "low" },
+        st.gear
+    );
+}
+
 fn simulation_tick(g: &Game<'_>, state: &Rc<RefCell<State>>) -> Result<Flow> {
     let now = sys::now_ms();
     controller_upkeep(g, now);
@@ -5922,6 +6137,7 @@ fn simulation_tick(g: &Game<'_>, state: &Rc<RefCell<State>>) -> Result<Flow> {
             st.pending_notice = None;
         }
     }
+    st.reload_range_config(g, now);
     let Ok(Some(veh)) = me.vehicle() else {
         st.note_exit(now);
         st.process_pending_exit(g, now);
@@ -6317,6 +6533,11 @@ fn simulation_tick(g: &Game<'_>, state: &Rc<RefCell<State>>) -> Result<Flow> {
             }
         }
     }
+    // v0.4.15: range box / splitter presses (polled at 60 Hz by the physics hook, here otherwise).
+    if !physics_ctrl_active {
+        poll_range_split_raw(now, auto_mode, st.ctrl_preset, pad_state.buttons);
+    }
+    apply_range_split_presses(&mut st, now, clutch_held, eff_clutch_mode, auto_mode);
     HOOK_LOGICAL_GEAR.store(st.gear as i32, Ordering::Relaxed);
     HOOK_AUTO_SEL.store(st.auto_sel as u8, Ordering::Relaxed);
     // v0.4.1: `1` is a range too (min = max = 1st), enforced by the same gearbox clamp as `2` / `D`.
@@ -7023,6 +7244,17 @@ impl MtMenu {
             Item::SmokeIntensity => Row::action("Smoke Intensity")
                     .detail(format!("{}%", st.smoke_intensity))
                     .description("Scales the roll-coal smoke (25% to 200%). Above 100% the smoke reaches full at a lower engine load"),
+            Item::RangeSplit => Row::action("Range / Splitter")
+                .detail(range::mode_label(st.range_mode))
+                .description("Truck-style gearbox. Range: the range key / button switches Low (your car's gears) and High (the same gears again, continuing past top gear), so twice the gears. Splitter: its key / button splits each gear into a low and a high half step. HUD shows L3 / H5 / 4+. Keys: range (L), splitter (K), rebindable in Key Bindings. Off: the gearbox is unchanged"),
+            Item::RangeNoClutch => Row::toggle("Range Shift Without Clutch", st.range_no_clutch)
+                .description("Off: with Manual Clutch the range only changes with the clutch in or in Neutral (otherwise GRIND). On: it changes any time. Auto Clutch always dips the clutch for it. The splitter never needs the clutch"),
+            Item::RangePad => Row::action("Range Button")
+                .detail(st.range_pad.label())
+                .description("Controller button for the range (with Range / Splitter on). D-Pad Left works on a short tap, so holding it still opens the vehicle menu. D-Pad Right / Down keep the game's radio and lights on that button blocked while you use it"),
+            Item::SplitPad => Row::action("Splitter Button")
+                .detail(st.split_pad.label())
+                .description("Controller button for the splitter (with Range / Splitter on). D-Pad Down is skipped while the shift preset is D-Pad Up / Down"),
             Item::ProbeControls => Row::toggle("Log Controls", PROBE_CONTROLS.load(Ordering::Relaxed))
                 .description("Writes which game controls read as held to the mod's log whenever they change (for bug reports about buttons). Not saved: off at the next start"),
             Item::Status => Row::action("Status")
@@ -7126,6 +7358,10 @@ impl MenuHandler for MtMenu {
                         st.free_rev_pops = on;
                         st.pop_armed = false;
                     }
+                    Some(Item::RangeNoClutch) => {
+                        st.range_no_clutch = on;
+                        st.publish_range_settings();
+                    }
                     _ => return Ok(()),
                 },
                 Event::Selected { page, row } => match item_at(page, row) {
@@ -7214,6 +7450,22 @@ impl MenuHandler for MtMenu {
                     }
                     Some(Item::StartGear) => {
                         st.start_gear = st.start_gear.toggle();
+                    }
+                    Some(Item::RangeSplit) => {
+                        st.range_mode = range::next_mode(st.range_mode);
+                        st.publish_range_settings();
+                    }
+                    Some(Item::RangePad) => {
+                        st.range_pad = st
+                            .range_pad
+                            .next(st.split_pad, st.ctrl_preset == ControllerPreset::DpadUpDown);
+                        st.publish_range_settings();
+                    }
+                    Some(Item::SplitPad) => {
+                        st.split_pad = st
+                            .split_pad
+                            .next(st.range_pad, st.ctrl_preset == ControllerPreset::DpadUpDown);
+                        st.publish_range_settings();
                     }
                     Some(Item::ResetNeutral) => {
                         st.gear = 0;
@@ -7308,6 +7560,16 @@ fn register(m: &mut Mod) {
             Ok(())
         });
     }
+    // v0.4.17: the range box / splitter keys are VIper actions too (0.4.15 read them from the
+    // keyboard table itself); presses are applied by the next tick, like the pad buttons.
+    m.action("range", Key::L, |_g| {
+        range::queue_key_press(true);
+        Ok(())
+    });
+    m.action("splitter", Key::K, |_g| {
+        range::queue_key_press(false);
+        Ok(())
+    });
 
     // Startup hook: install real CTransmission::Update & VehicleControl_SetChannel hooks,
     // load settings & resolved keybindings, start tick loop.
@@ -7415,7 +7677,8 @@ mod tests {
             Item::RevLimiter, Item::ShiftThrottleCut, Item::EngineBraking, Item::ClutchCreep,
             Item::LaunchBite, Item::StallEngine, Item::KbPreset, Item::CtrlPreset, Item::CtrlClutch,
             Item::ResetNeutral, Item::TransMode, Item::StartGear, Item::FreeRevPops, Item::RollCoal,
-            Item::SmokeIntensity, Item::ProbeControls, Item::Status,
+            Item::SmokeIntensity, Item::ProbeControls, Item::Status, Item::RangeSplit,
+            Item::RangeNoClutch, Item::RangePad, Item::SplitPad,
         ];
         let pages = [PAGE_MAIN, PAGE_GEARBOX, PAGE_CLUTCH, PAGE_CONTROLLER, PAGE_SOUND, PAGE_HUD, PAGE_DEBUG];
         for item in all {
@@ -7430,6 +7693,25 @@ mod tests {
         }
         assert_eq!(group_at(0), None);
         assert_eq!(group_at(1 + GROUPS.len()), None);
+    }
+
+    #[test]
+    fn v0415_feature_off_keeps_plain_gear_labels_and_settings_default_off() {
+        let mut b = [0u8; 4];
+        for (g, want) in [(-1, "R"), (0, "N"), (1, "1"), (6, "6"), (8, "8")] {
+            // Off: the same text as before 0.4.15, whatever high / split were left at.
+            assert_eq!(range::gear_label_into(&mut b, g, 0, true, true), want);
+        }
+        let st = State::new();
+        assert_eq!(st.range_mode, 0);
+        assert!(!st.range_no_clutch);
+        assert_eq!(st.range_pad, range::PadButton::DpadLeft);
+        assert_eq!(st.split_pad, range::PadButton::DpadRight);
+        assert_eq!(st.hud_gear().1, "1");
+        // Seeding lists the new keys for the launcher's Key Bindings tab.
+        let seeded = seed_missing_keybindings_toml("").unwrap();
+        assert!(seeded.contains("range = \"L\""), "{seeded}");
+        assert!(seeded.contains("splitter = \"K\""), "{seeded}");
     }
 
     #[test]
