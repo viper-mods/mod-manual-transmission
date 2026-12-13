@@ -14,14 +14,55 @@
 //! Reverse, Neutral and the automatic selector never use either. Everything here is pure or works
 //! on the atomics below, so it can run on the physics thread and the home thread alike.
 
+use alloc::format;
+use alloc::string::String;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use viper_rt::config::Config;
 
-/// `mt_range_splitter` bits (also the menu's cycle order: Off, Range, Splitter, Both).
+/// `mt_range_splitter` effective mode bits (`0..=3`: Off, Range, Splitter, Both).
 pub const RS_RANGE: u8 = 1;
 pub const RS_SPLIT: u8 = 2;
 pub const RS_BOTH: u8 = RS_RANGE | RS_SPLIT;
+/// v0.4.20 policy value: per-vehicle default fit + purchased per-car upgrades.
+pub const RS_AUTO: u8 = 4;
+
+/// `CVehicleModelInfo + 0x120` vehicle-type text label hashes (verified from `Pool::VehicleModels`).
+pub const VEH_TYPE_LABEL_OFF: usize = 0x120;
+/// `engine::text(0xC1CB_CC50)` == `"Off-Road Vehicle"`.
+pub const VEH_TYPE_OFFROAD: u32 = 0xC1CB_CC50;
+/// `engine::text(0x0429_48DD)` == `"Pickup"`.
+pub const VEH_TYPE_PICKUP: u32 = 0x0429_48DD;
+
+/// v0.4.20 default fit: JoBuilt '81 Phantom Custom gets Range + Splitter.
+pub const MODEL_PHANTOM: u64 = 0xEFA1_6C1F_C306_C197;
+/// v0.4.20 default fit: heavy trucks that come with a Splitter from the factory.
+pub const SPLITTER_TRUCK_MODELS: &[u64] = &[
+    0xD9DF_B2A3_3DCC_6CD0, // MTL Packer
+    0xA2D9_8D0B_FF75_BABB, // Cartright Hauler
+    0xDDEF_8843_112B_2F92, // Cartright Biff
+    0xA8E5_B3B7_5595_F855, // JoBuilt Rubble
+    0xA3BA_78A1_19B7_3731, // Vapid Guardian TX2
+];
+/// v0.4.20 default fit: dedicated 4x4 / off-road vehicles whose `+0x120` type label is `"Car"` or
+/// `"Military"` rather than `"Off-Road Vehicle"` or `"Pickup"`.
+pub const OFFROAD_4X4_MODELS: &[u64] = &[
+    0x42DC_813E_B4C3_3611, // Canis Kamacho
+    0xBFB1_B6CF_400D_352A, // Canis Mesa
+    0xAEBB_E86D_FF3F_AC68, // Canis '82 Crawler
+    0xFDF0_D712_CD97_F52C, // Annis '95 Hellion
+    0x2E0B_7176_D197_8A5C, // Benefactor Dubsta
+    0xFD9F_B602_2CD2_E727, // Vapid '70 Riata
+    0x4F97_3E5E_2320_1EB3, // Mammoth '92 Patriot
+];
+
+/// v0.4.20 shop prices (in-game cash) for installing a gearbox upgrade on the current vehicle.
+pub const PRICE_RANGE: u32 = 2_500;
+pub const PRICE_SPLITTER: u32 = 3_500;
+pub const PRICE_BOTH: u32 = 5_000;
+
+/// Store key prefix for per-vehicle purchased gearbox upgrades (`mt.car.<key> = 1|2|3`).
+pub const CAR_STORE_PREFIX: &str = "mt.car.";
 
 /// Which parts are on (`RS_*` bits; 0 = the feature is off and nothing below changes anything).
 pub static RS_MODE: AtomicU8 = AtomicU8::new(0);
@@ -166,7 +207,7 @@ impl PadButton {
     }
 }
 
-/// Menu / config label of a `RS_*` mode.
+/// Menu / config label of a `RS_*` effective mode (`0..=3`).
 pub fn mode_label(mode: u8) -> &'static str {
     match mode & RS_BOTH {
         RS_RANGE => "Range (High / Low)",
@@ -176,21 +217,153 @@ pub fn mode_label(mode: u8) -> &'static str {
     }
 }
 
-/// The menu's next mode: Off -> Range -> Splitter -> Range + Splitter -> Off.
+/// Short badge label for a car's fitted gearbox hardware.
+pub fn fit_short_label(mode: u8) -> &'static str {
+    match mode & RS_BOTH {
+        RS_RANGE => "Range",
+        RS_SPLIT => "Splitter",
+        RS_BOTH => "Range + Splitter",
+        _ => "Stock",
+    }
+}
+
+/// v0.4.20 menu / config label of a range policy (`RS_AUTO` or explicit `0..=3`).
+pub fn policy_label(policy: u8) -> &'static str {
+    if policy == RS_AUTO {
+        "Auto (Per Car)"
+    } else {
+        mode_label(policy)
+    }
+}
+
+/// v0.4.20 menu / key cycle order: Auto (Per Car) -> Off -> Range -> Splitter -> Range + Splitter -> Auto.
+pub fn next_policy(policy: u8) -> u8 {
+    match policy {
+        RS_AUTO => 0,
+        0 => RS_RANGE,
+        RS_RANGE => RS_SPLIT,
+        RS_SPLIT => RS_BOTH,
+        _ => RS_AUTO,
+    }
+}
+
+/// The menu's next explicit mode: Off -> Range -> Splitter -> Range + Splitter -> Off.
+#[cfg(test)]
 pub fn next_mode(mode: u8) -> u8 {
     ((mode & RS_BOTH) + 1) % 4
 }
 
-/// `mt_range_splitter` from a config file.
+/// `mt_range_splitter` from a config file (supports `"auto"` / `"per_car"` plus the explicit modes).
 pub fn parse_mode(s: &str) -> Option<u8> {
     let s = s.trim().trim_matches('"').to_ascii_lowercase().replace(['-', '_', ' ', '+'], "");
     Some(match s.as_str() {
+        "auto" | "default" | "percar" | "4" => RS_AUTO,
         "off" | "false" | "0" | "none" => 0,
         "range" | "1" => RS_RANGE,
         "splitter" | "split" | "2" => RS_SPLIT,
         "both" | "rangesplitter" | "on" | "true" | "3" => RS_BOTH,
         _ => return None,
     })
+}
+
+/// v0.4.20 default fit for a vehicle model:
+/// - Phantom (`'81 Phantom Custom`) -> Range + Splitter (`RS_BOTH`)
+/// - Packer, Hauler, Biff, Rubble, Guardian TX2 -> Splitter (`RS_SPLIT`)
+/// - Off-Road Vehicles (`+0x120 == 0xC1CB_CC50`), Pickups (`+0x120 == 0x0429_48DD`), and dedicated
+///   4x4s (Kamacho, Mesa, '82 Crawler, Hellion, Dubsta, '70 Riata, Patriot) -> Range (`RS_RANGE`)
+/// - Everything else -> `0` (Stock / Off)
+pub fn default_fit(model_hash: u64, veh_type_label: u32) -> u8 {
+    if model_hash == MODEL_PHANTOM {
+        return RS_BOTH;
+    }
+    if SPLITTER_TRUCK_MODELS.contains(&model_hash) {
+        return RS_SPLIT;
+    }
+    if veh_type_label == VEH_TYPE_OFFROAD
+        || veh_type_label == VEH_TYPE_PICKUP
+        || OFFROAD_4X4_MODELS.contains(&model_hash)
+    {
+        return RS_RANGE;
+    }
+    0
+}
+
+/// Effective `RS_*` mode for the active car given the global policy, the car's factory default fit,
+/// and any purchased/installed part for this car.
+pub fn resolve_effective_mode(policy: u8, default_fit: u8, installed: Option<u8>) -> u8 {
+    if policy == RS_AUTO {
+        installed.unwrap_or(default_fit) & RS_BOTH
+    } else {
+        policy & RS_BOTH
+    }
+}
+
+/// Normalizes a raw 8-byte ASCII license plate buffer from the game into a clean uppercase token
+/// (returns `None` if blank / unreadable / contains no alphanumeric characters).
+pub fn normalize_plate(raw: &[u8]) -> Option<String> {
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    let mut out = String::new();
+    let mut has_alnum = false;
+    for &b in &raw[..end] {
+        if b.is_ascii_alphanumeric() {
+            out.push((b as char).to_ascii_uppercase());
+            has_alnum = true;
+        } else if b == b'-' {
+            out.push('-');
+        } else if b == b' ' {
+            // Collapse spaces out so leading/trailing/padding spaces never create duplicate keys.
+        } else {
+            return None;
+        }
+    }
+    if has_alnum && out.len() <= 12 {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// Persistent vehicle identity key for [`CAR_STORE_PREFIX`]: `<16-hex-model>:<PLATE>` when the car
+/// has a readable plate, or `<16-hex-model>` for plateless vehicles (e.g. off-road buggies).
+pub fn car_store_key(model_hash: u64, plate: Option<&str>) -> String {
+    match plate.filter(|p| !p.is_empty()) {
+        Some(p) => format!("{model_hash:016x}:{p}"),
+        None => format!("{model_hash:016x}"),
+    }
+}
+
+/// Cost (in dollars) to install `target` (`RS_RANGE`, `RS_SPLIT`, or `RS_BOTH`) on a vehicle that
+/// currently has `current_fit` (`0..=3`). Returns `None` if already fitted or `target == 0`.
+pub fn upgrade_cost(current_fit: u8, target: u8) -> Option<u32> {
+    let cur = current_fit & RS_BOTH;
+    let tgt = target & RS_BOTH;
+    if tgt == 0 || cur == tgt {
+        return None;
+    }
+    Some(match (cur, tgt) {
+        (RS_RANGE, RS_BOTH) => PRICE_BOTH.saturating_sub(PRICE_RANGE),
+        (RS_SPLIT, RS_BOTH) => PRICE_BOTH.saturating_sub(PRICE_SPLITTER),
+        (_, RS_RANGE) => PRICE_RANGE,
+        (_, RS_SPLIT) => PRICE_SPLITTER,
+        (_, RS_BOTH) => PRICE_BOTH,
+        _ => return None,
+    })
+}
+
+/// Formats a dollar amount with thousands commas (`2500` -> `"$2,500"`).
+pub fn format_dollars(amount: u32) -> String {
+    let s = format!("{amount}");
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(bytes.len() + 4);
+    out.push('$');
+    for (i, &b) in bytes.iter().enumerate() {
+        let rem = bytes.len() - i;
+        if i > 0 && rem % 3 == 0 {
+            out.push(',');
+        }
+        out.push(b as char);
+    }
+    out
 }
 
 /// Average step between neighbouring forward gears (`< 1`, taller each gear), from the first and
@@ -703,10 +876,70 @@ mod tests {
         assert_eq!(next_mode(RS_RANGE), RS_SPLIT);
         assert_eq!(next_mode(RS_SPLIT), RS_BOTH);
         assert_eq!(next_mode(RS_BOTH), 0);
+        assert_eq!(next_policy(RS_AUTO), 0);
+        assert_eq!(next_policy(0), RS_RANGE);
+        assert_eq!(next_policy(RS_RANGE), RS_SPLIT);
+        assert_eq!(next_policy(RS_SPLIT), RS_BOTH);
+        assert_eq!(next_policy(RS_BOTH), RS_AUTO);
         assert_eq!(parse_mode("\"range+splitter\""), Some(RS_BOTH));
         assert_eq!(parse_mode("splitter"), Some(RS_SPLIT));
         assert_eq!(parse_mode("off"), Some(0));
+        assert_eq!(parse_mode("auto"), Some(RS_AUTO));
+        assert_eq!(parse_mode("per_car"), Some(RS_AUTO));
         assert_eq!(parse_mode("x"), None);
+    }
+
+    #[test]
+    fn default_fit_matches_offroad_trucks_and_phantom() {
+        // Phantom gets Range + Splitter.
+        assert_eq!(default_fit(MODEL_PHANTOM, 0xC37A_7332), RS_BOTH);
+        // Packer, Hauler, Biff, Rubble, Guardian TX2 get Splitter.
+        for &m in SPLITTER_TRUCK_MODELS {
+            assert_eq!(default_fit(m, 0xC37A_7332), RS_SPLIT, "truck {m:#x}");
+        }
+        // Off-Road Vehicles and Pickups get Range.
+        assert_eq!(default_fit(0x5414_B212_485D_F7C9, VEH_TYPE_PICKUP), RS_RANGE); // Sandking XL
+        assert_eq!(default_fit(0x1111_2222_3333_4444, VEH_TYPE_OFFROAD), RS_RANGE);
+        // Dedicated 4x4s (Kamacho, Mesa, Crawler, Hellion, Dubsta, '70 Riata, Patriot) get Range.
+        for &m in OFFROAD_4X4_MODELS {
+            assert_eq!(default_fit(m, 0x1DC2_FBAD), RS_RANGE, "4x4 {m:#x}");
+        }
+        // Normal cars (e.g. Banshee) default to Stock / Off.
+        assert_eq!(default_fit(0xDEAD_BEEF_CAFE_BABE, 0x1DC2_FBAD), 0);
+    }
+
+    #[test]
+    fn per_car_persistence_key_and_shop_pricing() {
+        assert_eq!(normalize_plate(b"48KLM921"), Some(String::from("48KLM921")));
+        assert_eq!(normalize_plate(b" 12ab 34\0"), Some(String::from("12AB34")));
+        assert_eq!(normalize_plate(b"\0\0\0\0\0\0\0\0"), None);
+        assert_eq!(normalize_plate(b"        "), None);
+        assert_eq!(normalize_plate(b"\xff\xfeAB12"), None);
+        assert_eq!(
+            car_store_key(0xD9DF_B2A3_3DCC_6CD0, Some("48KLM921")),
+            "d9dfb2a33dcc6cd0:48KLM921"
+        );
+        assert_eq!(car_store_key(0xD9DF_B2A3_3DCC_6CD0, None), "d9dfb2a33dcc6cd0");
+
+        // Policy resolution: Auto uses installed upgrade if any, else default fit.
+        assert_eq!(resolve_effective_mode(RS_AUTO, RS_RANGE, None), RS_RANGE);
+        assert_eq!(resolve_effective_mode(RS_AUTO, 0, Some(RS_SPLIT)), RS_SPLIT);
+        assert_eq!(resolve_effective_mode(RS_AUTO, RS_SPLIT, Some(RS_BOTH)), RS_BOTH);
+        // Explicit global override wins over both.
+        assert_eq!(resolve_effective_mode(0, RS_BOTH, Some(RS_BOTH)), 0);
+        assert_eq!(resolve_effective_mode(RS_BOTH, 0, None), RS_BOTH);
+
+        // Shop upgrade costs: no double-buy, partial upgrade discount to Both.
+        assert_eq!(upgrade_cost(0, RS_RANGE), Some(PRICE_RANGE));
+        assert_eq!(upgrade_cost(0, RS_SPLIT), Some(PRICE_SPLITTER));
+        assert_eq!(upgrade_cost(0, RS_BOTH), Some(PRICE_BOTH));
+        assert_eq!(upgrade_cost(RS_RANGE, RS_RANGE), None);
+        assert_eq!(upgrade_cost(RS_RANGE, RS_BOTH), Some(PRICE_BOTH - PRICE_RANGE));
+        assert_eq!(upgrade_cost(RS_SPLIT, RS_BOTH), Some(PRICE_BOTH - PRICE_SPLITTER));
+        assert_eq!(upgrade_cost(RS_BOTH, RS_BOTH), None);
+        assert_eq!(format_dollars(2500), "$2,500");
+        assert_eq!(format_dollars(5000), "$5,000");
+        assert_eq!(format_dollars(0), "$0");
     }
 
     #[test]

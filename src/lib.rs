@@ -166,6 +166,44 @@ const EXHAUST_EVENT_SIG: &[u8] = &[
     0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x85, 0xC9, 0x74, 0x2D, 0x8B, 0x89, 0x9C, 0x00, 0x00, 0x00,
 ];
 const JOAAT_BACKFIRE: u32 = 0x5F6B_9093;
+/// v0.4.20: direct engine one-shot audio entry (`audEngine_PlayOneShot`) + `audSoundInitParams`
+/// ctor/dtor so the Jake brake can boost backfire gain (`+12 dB` via `params + 0x14C`, clamped by
+/// the engine's `[-300, +24]` dB setter) and layer multiple overlapping shots past the 61-frame
+/// per-engine cooldown (`aud_engine + 0x210`).
+const AUDIO_ENTITY_FROM_ID_RVA: u32 = 0x0506_C3D0;
+const AUDIO_ENTITY_FROM_ID_SIG: &[u8] = &[0xE9, 0x4B, 0x6D, 0xD6, 0xFF];
+const AUDIO_VEH_FROM_ENTITY_RVA: u32 = 0x007A_0C50;
+const AUDIO_VEH_FROM_ENTITY_SIG: &[u8] = &[
+    0x48, 0x83, 0xEC, 0x28, 0x48, 0x85, 0xC9, 0x75, 0x07, 0x31, 0xC0, 0x48, 0x83, 0xC4, 0x28, 0xC3,
+];
+const AUD_ENGINE_PLAY_ONESHOT_RVA: u32 = 0x0084_07B0;
+const AUD_ENGINE_PLAY_ONESHOT_SIG: &[u8] = &[
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0xF0, 0x03, 0x00,
+];
+const AUD_INIT_PARAMS_CTOR_RVA: u32 = 0x052B_3070;
+const AUD_INIT_PARAMS_CTOR_SIG: &[u8] = &[
+    0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0xC5, 0xFA, 0x10, 0x0D, 0x5A, 0x3E, 0xD1, 0x00, 0xC5, 0xF8,
+];
+const AUD_INIT_PARAMS_DTOR_RVA: u32 = 0x04DE_1380;
+const AUD_INIT_PARAMS_DTOR_SIG: &[u8] = &[0xE9, 0x0B, 0x00, 0x00, 0x00];
+const AUDIO_FRAME_RVA: u32 = 0x0ABB_EF40;
+const AUD_VEH_ENGINE_OFF: usize = 0x68;
+const AUD_ENGINE_ACTIVE_COUNT_OFF: usize = 0x1F4;
+const AUD_ENGINE_COOLDOWN_FRAME_OFF: usize = 0x210;
+const AUD_INIT_PARAMS_VOL_OFF: usize = 0x14C;
+const AUD_INIT_PARAMS_DTOR_OFF: usize = 0x37A;
+/// Volume boost (dB) on Jake brake backfire one-shots (game setter clamps to `[-300, +24]`).
+const JAKE_BACKFIRE_GAIN_DB: f32 = 12.0;
+/// Simultaneous layered backfire one-shots fired per Jake brake pulse (+6 dB acoustic layering).
+const JAKE_BACKFIRE_LAYERS: u32 = 2;
+
+/// v0.4.20: per-vehicle component holding the 8-byte ASCII license plate string at `+0x508`
+/// (`sub_144E681D0(entity_id)` -> `comp + 0x508`), used for per-car gearbox upgrade persistence.
+const VEH_PLATE_COMP_RVA: u32 = 0x04E6_81D0;
+const VEH_PLATE_COMP_SIG: &[u8] = &[
+    0xB8, 0x11, 0x05, 0x00, 0x00, 0x48, 0x8D, 0x15, 0xD4, 0x71, 0xD5, 0x05, 0xC4, 0xE2, 0x78, 0xF7,
+];
+const VEH_PLATE_TEXT_OFF: usize = 0x508;
 /// v0.4.9 roll coal. The car exhaust effects (per exhaust bone; builders `0x0039_6510`, offset id
 /// 69, and `0x0039_6900`, id 149, run from the vehicle vfx update `0x0523_0810`) read the throttle
 /// from `VehicleControl_GetThrottle`, the `KEY_THROTTLE` channel the mod holds at 0 in Neutral /
@@ -632,6 +670,7 @@ const PAGE_CONTROLLER: u32 = 3;
 const PAGE_SOUND: u32 = 4;
 const PAGE_HUD: u32 = 5;
 const PAGE_DEBUG: u32 = 6;
+const PAGE_SHOP: u32 = 7;
 
 /// One setting (or action) row of the menu; where it sits is [`page_items`]'s business, so a row
 /// keeps its handler and its saved key wherever it is shown.
@@ -660,6 +699,11 @@ enum Item {
     ProbeControls,
     Status,
     RangeSplit,
+    GearboxShop,
+    BuyRange,
+    BuySplitter,
+    BuyBoth,
+    RemoveUpgrade,
     RangeNoClutch,
     RangePad,
     SplitPad,
@@ -692,8 +736,10 @@ fn page_items(page: u32) -> &'static [Item] {
             Item::JakeBrake,
             Item::KbPreset,
             Item::RangeSplit,
+            Item::GearboxShop,
             Item::RangeNoClutch,
         ],
+        PAGE_SHOP => &[Item::BuyRange, Item::BuySplitter, Item::BuyBoth, Item::RemoveUpgrade],
         PAGE_CLUTCH => &[
             Item::ClutchMode,
             Item::AutoClutchArmed,
@@ -1335,7 +1381,7 @@ fn poll_controls_from_physics(now_ms: u64, mut mode: u8) -> PhysicsInputSnapshot
         return cached_snapshot(mode);
     }
 
-    // Never interfere with controller navigation while any VIper mod menu is open.
+    // Never interfere with controller or keyboard navigation while any VIper mod menu is open.
     if bus::any_menu_blocking(now_ms) {
         range::poll(now_ms, true, false, false, 0, false, false, false);
         HOOK_CTRL_PREV_UP.store(false, Ordering::Relaxed);
@@ -1345,7 +1391,15 @@ fn poll_controls_from_physics(now_ms: u64, mut mode: u8) -> PhysicsInputSnapshot
         HOOK_CTRL_CLUTCH_HELD.store(false, Ordering::Relaxed);
         HOOK_ANY_CLUTCH_HELD.store(false, Ordering::Relaxed);
         HOOK_AIM_INTENT.store(false, Ordering::Relaxed);
-        return cached_snapshot(mode);
+        HOOK_LAST_THROTTLE_IN_BITS.store(0f32.to_bits(), Ordering::Relaxed);
+        HOOK_LAST_BRAKE_IN_BITS.store(0f32.to_bits(), Ordering::Relaxed);
+        HOOK_LAST_HANDBRAKE.store(false, Ordering::Relaxed);
+        return PhysicsInputSnapshot {
+            mode,
+            throttle_in: 0.0,
+            brake_in: 0.0,
+            handbrake: false,
+        };
     }
 
     // v0.4.1: held drive-by aim counts as armed at 60 Hz (the game's armed check only runs on the
@@ -2852,6 +2906,128 @@ fn trigger_exhaust_backfire(veh_ptr: usize) -> bool {
     true
 }
 
+fn jake_audio_verified() -> bool {
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    match STATE.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            let ok = sig_matches(AUDIO_ENTITY_FROM_ID_RVA, AUDIO_ENTITY_FROM_ID_SIG)
+                && sig_matches(AUDIO_VEH_FROM_ENTITY_RVA, AUDIO_VEH_FROM_ENTITY_SIG)
+                && sig_matches(AUD_ENGINE_PLAY_ONESHOT_RVA, AUD_ENGINE_PLAY_ONESHOT_SIG)
+                && sig_matches(AUD_INIT_PARAMS_CTOR_RVA, AUD_INIT_PARAMS_CTOR_SIG)
+                && sig_matches(AUD_INIT_PARAMS_DTOR_RVA, AUD_INIT_PARAMS_DTOR_SIG)
+                && readable(game_addr(AUDIO_FRAME_RVA), 4);
+            STATE.store(if ok { 1 } else { 2 }, Ordering::Relaxed);
+            ok
+        }
+    }
+}
+
+fn plate_comp_verified() -> bool {
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    match STATE.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            let ok = sig_matches(VEH_PLATE_COMP_RVA, VEH_PLATE_COMP_SIG);
+            STATE.store(if ok { 1 } else { 2 }, Ordering::Relaxed);
+            ok
+        }
+    }
+}
+
+/// v0.4.20: reads the vehicle's normalized license plate string from its customization component
+/// (`VEH_PLATE_COMP_RVA(entity_id) + 0x508`), or `None` for plateless vehicles.
+fn read_vehicle_plate(veh_ptr: usize) -> Option<String> {
+    if !plate_comp_verified() || !plausible(veh_ptr) || !readable(veh_ptr + g_layout::entity::ID, 4) {
+        return None;
+    }
+    // SAFETY: verified live vehicle entity and verified read-only component lookup.
+    unsafe {
+        let entity_id = engine::rd::<u32>(veh_ptr + g_layout::entity::ID);
+        let lookup: extern "C" fn(u32) -> usize = core::mem::transmute(game_addr(VEH_PLATE_COMP_RVA));
+        let comp = lookup(entity_id);
+        if !plausible(comp) || !readable(comp + VEH_PLATE_TEXT_OFF, 8) {
+            return None;
+        }
+        let raw = core::slice::from_raw_parts((comp + VEH_PLATE_TEXT_OFF) as *const u8, 8);
+        range::normalize_plate(raw)
+    }
+}
+
+/// v0.4.20: reads the vehicle-type text label hash at `CVehicleModelInfo + 0x120` (e.g.
+/// `"Off-Road Vehicle"` `0xC1CB_CC50`, `"Pickup"` `0x0429_48DD`). Returns `0` if unavailable.
+fn read_model_veh_type_label(model_hash: u64) -> u32 {
+    if model_hash == 0 {
+        return 0;
+    }
+    let mi = engine::archetype_ptr(model_hash);
+    if !plausible(mi) || !readable(mi + range::VEH_TYPE_LABEL_OFF, 4) {
+        return 0;
+    }
+    // SAFETY: `mi` is a live `CVehicleModelInfo` record checked readable.
+    unsafe { engine::rd::<u32>(mi + range::VEH_TYPE_LABEL_OFF) }
+}
+
+/// 32-byte-aligned storage for the game's `audSoundInitParams` (`vmovaps` requires >= 16-byte
+/// alignment in `AUD_INIT_PARAMS_CTOR_RVA`).
+#[repr(C, align(32))]
+struct AudSoundInitParams([u8; 0x3B0]);
+
+/// v0.4.20: triggers a louder, layered backfire pulse on `veh_ptr` while the Jake brake is
+/// active: passes a `+12 dB` `RequestedVolume` in `audSoundInitParams` and fires
+/// [`JAKE_BACKFIRE_LAYERS`] overlapping one-shots past the 61-frame cooldown. Returns the number
+/// of one-shots started (falls back to [`trigger_exhaust_backfire`] if audio sites don't match).
+fn trigger_jake_backfire(veh_ptr: usize) -> u32 {
+    if !plausible(veh_ptr) || !readable(veh_ptr + g_layout::entity::ID, 4) {
+        return 0;
+    }
+    if !jake_audio_verified() {
+        return u32::from(trigger_exhaust_backfire(veh_ptr));
+    }
+    // SAFETY: all 5 audio RVAs + `AUDIO_FRAME_RVA` matched their signatures; `AudSoundInitParams`
+    // is 32-byte aligned and destroyed with the game's matching dtor after each call.
+    unsafe {
+        let entity_id = engine::rd::<u32>(veh_ptr + g_layout::entity::ID);
+        let get_ent: extern "C" fn(u32) -> usize = core::mem::transmute(game_addr(AUDIO_ENTITY_FROM_ID_RVA));
+        let get_veh_aud: extern "C" fn(usize) -> usize = core::mem::transmute(game_addr(AUDIO_VEH_FROM_ENTITY_RVA));
+        let play: extern "C" fn(usize, u32, *mut u8) = core::mem::transmute(game_addr(AUD_ENGINE_PLAY_ONESHOT_RVA));
+        let ctor: extern "C" fn(*mut u8) -> usize = core::mem::transmute(game_addr(AUD_INIT_PARAMS_CTOR_RVA));
+        let dtor: extern "C" fn(*mut u8) = core::mem::transmute(game_addr(AUD_INIT_PARAMS_DTOR_RVA));
+
+        let ent = get_ent(entity_id);
+        let veh_aud = get_veh_aud(ent);
+        if !plausible(veh_aud) || !readable(veh_aud + AUD_VEH_ENGINE_OFF, 8) {
+            return 0;
+        }
+        let aud_eng = engine::rd::<usize>(veh_aud + AUD_VEH_ENGINE_OFF);
+        if !plausible(aud_eng) || !readable(aud_eng + AUD_ENGINE_COOLDOWN_FRAME_OFF, 4) {
+            return 0;
+        }
+        let frame = engine::rd::<u32>(game_addr(AUDIO_FRAME_RVA));
+        let before = engine::rd::<u32>(aud_eng + AUD_ENGINE_ACTIVE_COUNT_OFF);
+        let mut fired = 0u32;
+        for _ in 0..JAKE_BACKFIRE_LAYERS {
+            // Clear the 61-frame per-engine one-shot cooldown so layered pulses play cleanly.
+            engine::wr::<u32>(aud_eng + AUD_ENGINE_COOLDOWN_FRAME_OFF, frame.wrapping_sub(0x40));
+            let mut params = AudSoundInitParams([0u8; 0x3B0]);
+            let p = params.0.as_mut_ptr();
+            ctor(p);
+            *(p.add(AUD_INIT_PARAMS_VOL_OFF) as *mut f32) = JAKE_BACKFIRE_GAIN_DB;
+            play(aud_eng, JOAAT_BACKFIRE, p);
+            dtor(p.add(AUD_INIT_PARAMS_DTOR_OFF));
+            fired += 1;
+        }
+        let after = engine::rd::<u32>(aud_eng + AUD_ENGINE_ACTIVE_COUNT_OFF);
+        if after > before {
+            after - before
+        } else {
+            fired
+        }
+    }
+}
+
 /// v0.4.8 pure: lift-off pop while free-revving. Arms once the throttle reaches
 /// [`POP_ARM_THROTTLE`] at [`POP_MIN_REV_RATIO`] revs or more, and fires (once) when it drops to
 /// [`POP_LIFT_THROTTLE`] with the revs still that high, at most every [`POP_COOLDOWN_MS`].
@@ -3476,17 +3652,19 @@ impl JakeBrakeMode {
     }
 }
 
-/// The Jake brake works from this share of the rev range (idle 0, redline 1) up.
-const JAKE_MIN_REV: f32 = 0.30;
+/// v0.4.20 Jake brake rev hysteresis: engages at or above [`JAKE_ON_REV`] (~30% revs) and stays
+/// engaged until revs drop below [`JAKE_OFF_REV`] (~24% revs), preventing on/off flicker.
+const JAKE_ON_REV: f32 = 0.30;
+const JAKE_OFF_REV: f32 = 0.24;
 /// ... and down to this forward speed (m/s, ~11 km/h); it never slows the car below it.
 const JAKE_MIN_SPEED: f32 = 3.0;
 /// Ramp-in after it engages (a real one comes in over a couple of engine cycles, no jolt).
 const JAKE_RAMP_MS: u64 = 200;
-/// Jake brake sound: one game exhaust backfire per this many ms while it brakes (the game's
-/// engine one-shot has its own ~61-frame cooldown).
-const JAKE_POP_MS: u64 = 1100;
+/// v0.4.20 Jake brake sound: layered, volume-boosted exhaust backfire pulse cadence (ms).
+const JAKE_POP_MS: u64 = 420;
 
-/// v0.4.19 pure: whether the Jake brake works now (see [`compute_jake_decel`]).
+/// v0.4.20 pure: whether the Jake brake works now (with rev hysteresis via `was_active`:
+/// engages at >= [`JAKE_ON_REV`] and holds until < [`JAKE_OFF_REV`]).
 #[allow(clippy::too_many_arguments)]
 fn jake_eligible(
     mode: JakeBrakeMode,
@@ -3497,7 +3675,9 @@ fn jake_eligible(
     handbrake: bool,
     airborne: bool,
     stalled: bool,
+    was_active: bool,
 ) -> bool {
+    let min_rev = if was_active { JAKE_OFF_REV } else { JAKE_ON_REV };
     mode != JakeBrakeMode::Off
         && gear >= 1
         && throttle_in < 0.05
@@ -3505,14 +3685,14 @@ fn jake_eligible(
         && !airborne
         && !stalled
         && rev_norm.is_finite()
-        && rev_norm >= JAKE_MIN_REV
+        && rev_norm >= min_rev
         && fwd_speed > JAKE_MIN_SPEED
 }
 
-/// v0.4.19 pure: the Jake brake's deceleration (m/s^2, `>= 0`). Only in a forward gear with the
+/// v0.4.20 pure: the Jake brake's deceleration (m/s^2, `>= 0`). Only in a forward gear with the
 /// clutch engaged (the caller's locked-gear mode), throttle released, no handbrake, wheels on the
-/// ground, engine running, above [`JAKE_MIN_REV`] and [`JAKE_MIN_SPEED`]. Stronger at high revs
-/// and in low gears (the retarding torque goes through the gear ratio), like the real thing.
+/// ground, engine running, above [`JAKE_ON_REV`] (or [`JAKE_OFF_REV`] while already active) and
+/// [`JAKE_MIN_SPEED`]. Stronger at high revs and in low gears, like the real thing.
 #[allow(clippy::too_many_arguments)]
 fn compute_jake_decel(
     mode: JakeBrakeMode,
@@ -3524,11 +3704,12 @@ fn compute_jake_decel(
     airborne: bool,
     stalled: bool,
     engaged_ms: u64,
+    was_active: bool,
 ) -> f32 {
-    if !jake_eligible(mode, gear, rev_norm, fwd_speed, throttle_in, handbrake, airborne, stalled) {
+    if !jake_eligible(mode, gear, rev_norm, fwd_speed, throttle_in, handbrake, airborne, stalled, was_active) {
         return 0.0;
     }
-    let x = ((rev_norm - JAKE_MIN_REV) / (1.0 - JAKE_MIN_REV)).clamp(0.0, 1.0);
+    let x = ((rev_norm - JAKE_OFF_REV) / (1.0 - JAKE_OFF_REV)).clamp(0.0, 1.0);
     let rev_curve = 0.45 + 0.55 * x;
     let gear_mult = match gear {
         1 => 1.00,
@@ -3591,14 +3772,15 @@ fn jake_brake_step(mode: u8, throttle_in: f32, handbrake: bool, idle_omega: f32,
         let fwd = engine::basis(veh)[1];
         let fwd_speed = vel.x * fwd.x + vel.y * fwd.y + vel.z * fwd.z;
         let since = HOOK_JAKE_SINCE_MS.load(Ordering::Relaxed);
+        let was_active = since != 0;
         let engaged_ms = if since == 0 { 0 } else { now_ms.saturating_sub(since) };
         let airborne = HOOK_AIRBORNE.load(Ordering::Relaxed);
         let stalled = HOOK_STALLED.load(Ordering::Relaxed);
-        if !jake_eligible(jmode, gear, rev_norm, fwd_speed, throttle_in, handbrake, airborne, stalled) {
+        if !jake_eligible(jmode, gear, rev_norm, fwd_speed, throttle_in, handbrake, airborne, stalled, was_active) {
             stop();
             return;
         }
-        let a = compute_jake_decel(jmode, gear, rev_norm, fwd_speed, throttle_in, handbrake, airborne, stalled, engaged_ms);
+        let a = compute_jake_decel(jmode, gear, rev_norm, fwd_speed, throttle_in, handbrake, airborne, stalled, engaged_ms, was_active);
         if since == 0 {
             HOOK_JAKE_SINCE_MS.store(now_ms.max(1), Ordering::Relaxed);
             HOOK_JAKE_DV_BITS.store(0f32.to_bits(), Ordering::Relaxed);
@@ -4118,9 +4300,14 @@ struct State {
     pending_notice: Option<&'static str>,
     trans_mode: TransMode,
     start_gear: StartGear,
-    /// v0.4.15: range box / splitter (`range::RS_*` bits), range change without the clutch, and
-    /// the pad buttons. Mirrored in the `range::RS_*` atomics by `publish_range_settings`.
+    /// v0.4.20: global range / splitter policy (`range::RS_AUTO` = per-vehicle default fit +
+    /// purchased upgrades; or explicit global override `0..=3`), plus the resolved active mode
+    /// (`range_mode`, `0..=3`) mirrored in `range::RS_MODE`.
+    range_policy: u8,
     range_mode: u8,
+    /// v0.4.20: purchased per-car gearbox upgrades (`<model_hash>:<PLATE>` -> `RS_RANGE`/`RS_SPLIT`/`RS_BOTH`),
+    /// persisted in the mod's store under `mt.car.<key>`.
+    car_boxes: BTreeMap<String, u8>,
     range_no_clutch: bool,
     range_pad: range::PadButton,
     split_pad: range::PadButton,
@@ -4137,6 +4324,9 @@ struct State {
     pending_exit: Option<((usize, u32), RememberedGear)>,
     last_driven: Option<((usize, u32), RememberedGear)>,
     active_model: u64,
+    active_plate: Option<String>,
+    active_car_key: String,
+    active_default_fit: u8,
     active_veh: Option<(usize, u32)>,
     active_trans: usize,
     gear: i8, // -1 = R, 0 = N, 1..=top_gear
@@ -4186,9 +4376,10 @@ struct State {
     clutch_keys: Vec<Key>,
     neutral_bypass_keys: Vec<Key>,
 
-    // Cached model exclusion map (built lazily once from g.vehicle_models())
+    // Cached model exclusion & name maps (built lazily once from g.vehicle_models())
     model_cache_ready: bool,
     excluded_models: BTreeMap<u64, bool>,
+    model_names: BTreeMap<u64, String>,
 
     // Scaleform HUD movie (owned in global `HUD_MOVIE_SLOT` for 60 Hz physics-thread live RPM push)
     movie_failed: bool,
@@ -4236,7 +4427,9 @@ impl State {
             pending_notice: None,
             trans_mode: TransMode::Manual,
             start_gear: StartGear::Neutral,
+            range_policy: range::RS_AUTO,
             range_mode: 0,
+            car_boxes: BTreeMap::new(),
             range_no_clutch: false,
             range_pad: range::PadButton::DpadLeft,
             split_pad: range::PadButton::DpadRight,
@@ -4248,6 +4441,9 @@ impl State {
             pending_exit: None,
             last_driven: None,
             active_model: 0,
+            active_plate: None,
+            active_car_key: String::new(),
+            active_default_fit: 0,
             active_veh: None,
             active_trans: 0,
             gear: 1,
@@ -4293,6 +4489,7 @@ impl State {
             neutral_bypass_keys: Vec::new(),
             model_cache_ready: false,
             excluded_models: BTreeMap::new(),
+            model_names: BTreeMap::new(),
             movie_failed: false,
             hud_visible: false,
             last_ui_size: (0.0, 0.0),
@@ -4364,7 +4561,23 @@ impl State {
         self.trans_mode = TransMode::from_i64(s.get_i64("mt.trans_mode").unwrap_or(0));
         HOOK_AUTO_MODE.store(self.trans_mode == TransMode::Automatic, Ordering::Relaxed);
         self.start_gear = StartGear::from_i64(s.get_i64("mt.start_gear").unwrap_or(0));
-        self.range_mode = (s.get_i64("mt.range_splitter").unwrap_or(0).clamp(0, 3)) as u8;
+        // v0.4.20: default policy is Auto (Per Car) so factory off-road/truck fits and per-car
+        // shop upgrades work out of the box. Explicit `mt.range_policy` (0..=4) overrides it.
+        self.range_policy = match s.get_i64("mt.range_policy") {
+            Some(v) if (0..=4).contains(&v) => v as u8,
+            _ => range::RS_AUTO,
+        };
+        self.car_boxes.clear();
+        for key in s.keys() {
+            if let Some(car_key) = key.strip_prefix(range::CAR_STORE_PREFIX) {
+                if let Some(v) = s.get_i64(&key) {
+                    let bits = (v.clamp(0, 3) as u8) & range::RS_BOTH;
+                    if bits != 0 && !car_key.is_empty() {
+                        self.car_boxes.insert(String::from(car_key), bits);
+                    }
+                }
+            }
+        }
         self.range_no_clutch = s.get_bool("mt.range_without_clutch").unwrap_or(false);
         self.range_pad = s
             .get_i64("mt.range_pad")
@@ -4375,7 +4588,44 @@ impl State {
         self.cycle_pad = s
             .get_i64("mt.range_mode_pad")
             .map_or(range::PadButton::Off, |v| range::PadButton::from_u8(v.clamp(0, 3) as u8));
+        self.refresh_active_range_mode();
+    }
+
+    /// Purchased gearbox upgrade for the currently active car, if any.
+    fn active_installed_fit(&self) -> Option<u8> {
+        if self.active_car_key.is_empty() {
+            return None;
+        }
+        self.car_boxes.get(&self.active_car_key).copied()
+    }
+
+    /// The active car's own hardware fit (purchased upgrade, else factory default fit).
+    fn active_fitted_box(&self) -> u8 {
+        self.active_installed_fit().unwrap_or(self.active_default_fit) & range::RS_BOTH
+    }
+
+    /// Recomputes `self.range_mode` from `range_policy` + the active car's default/installed fit
+    /// and mirrors it to the physics hook atomics.
+    fn refresh_active_range_mode(&mut self) {
+        self.range_mode = range::resolve_effective_mode(
+            self.range_policy,
+            self.active_default_fit,
+            self.active_installed_fit(),
+        );
         self.publish_range_settings();
+    }
+
+    /// Friendly display label for the currently active vehicle (name + plate when known).
+    fn active_car_label(&self) -> String {
+        let name = self
+            .model_names
+            .get(&self.active_model)
+            .cloned()
+            .unwrap_or_else(|| format!("{:#x}", self.active_model));
+        match self.active_plate.as_deref() {
+            Some(p) if !p.is_empty() => format!("{name} [{p}]"),
+            _ => name,
+        }
     }
 
     /// v0.4.15: mirrors the range / splitter settings into the atomics the physics hook reads.
@@ -4421,8 +4671,8 @@ impl State {
         let first = self.range_file_cfg.is_none();
         let mut changed = false;
         if let Some(v) = f.mode.filter(|&v| first || last.mode != Some(v)) {
-            changed |= self.range_mode != v;
-            self.range_mode = v;
+            changed |= self.range_policy != v;
+            self.range_policy = v;
         }
         if let Some(v) = f.no_clutch.filter(|&v| first || last.no_clutch != Some(v)) {
             changed |= self.range_no_clutch != v;
@@ -4442,14 +4692,15 @@ impl State {
         }
         self.range_file_cfg = Some(f);
         if changed {
+            self.refresh_active_range_mode();
             viper::log!(
-                "manual-transmission: range / splitter from config: {}, without clutch {}, pad {} / {}",
+                "manual-transmission: range / splitter from config: {} (effective {}), without clutch {}, pad {} / {}",
+                range::policy_label(self.range_policy),
                 range::mode_label(self.range_mode),
                 self.range_no_clutch,
                 self.range_pad.label(),
                 self.split_pad.label()
             );
-            self.publish_range_settings();
             self.save(g);
         }
     }
@@ -4478,11 +4729,108 @@ impl State {
         let _ = s.set("mt.ctrl_clutch", self.ctrl_clutch as i64);
         let _ = s.set("mt.trans_mode", self.trans_mode as i64);
         let _ = s.set("mt.start_gear", self.start_gear as i64);
+        let _ = s.set("mt.range_policy", self.range_policy as i64);
         let _ = s.set("mt.range_splitter", self.range_mode as i64);
         let _ = s.set("mt.range_without_clutch", self.range_no_clutch);
         let _ = s.set("mt.range_pad", self.range_pad as i64);
         let _ = s.set("mt.splitter_pad", self.split_pad as i64);
         let _ = s.set("mt.range_mode_pad", self.cycle_pad as i64);
+    }
+
+    /// v0.4.20: buys and installs `target` (`RS_RANGE`, `RS_SPLIT`, or `RS_BOTH`) on the active
+    /// vehicle, deducting in-game wallet cash and persisting the part per car (`model:plate`).
+    fn buy_gearbox_upgrade(&mut self, g: &Game<'_>, target: u8) {
+        let Ok(me) = g.player() else {
+            let _ = g.notify("Manual Transmission: Player not ready.");
+            return;
+        };
+        let Ok(Some(veh)) = me.vehicle() else {
+            let _ = g.notify("Manual Transmission: Get in a vehicle to buy a gearbox upgrade.");
+            return;
+        };
+        if self.active_veh.is_none() || self.active_model == 0 {
+            let model = veh.model().map(|m| m.hash()).unwrap_or(0);
+            if model == 0 {
+                let _ = g.notify("Manual Transmission: Get in a ground vehicle first.");
+                return;
+            }
+            self.active_model = model;
+            self.active_plate = read_vehicle_plate(veh.address());
+            self.active_car_key = range::car_store_key(model, self.active_plate.as_deref());
+            self.active_default_fit = range::default_fit(model, read_model_veh_type_label(model));
+        }
+        let current = self.active_fitted_box();
+        let Some(cost) = range::upgrade_cost(current, target) else {
+            let _ = g.notify(&format!(
+                "Manual Transmission: {} already fitted on {}.",
+                range::fit_short_label(target),
+                self.active_car_label()
+            ));
+            return;
+        };
+        let cash = match me.cash() {
+            Ok(c) => c,
+            Err(_) => {
+                let _ = g.notify("Manual Transmission: Can't access your wallet cash right now.");
+                return;
+            }
+        };
+        if cash < cost {
+            viper::log!(
+                "manual-transmission: buy {} refused: need ${cost}, have ${cash}",
+                range::fit_short_label(target)
+            );
+            let _ = g.notify(&format!(
+                "Manual Transmission: Need {} cash for {} (you have {}).",
+                range::format_dollars(cost),
+                range::fit_short_label(target),
+                range::format_dollars(cash)
+            ));
+            return;
+        }
+        if let Err(e) = me.remove_item(viper::Item::CURRENCY_CASH, cost) {
+            viper::log!("manual-transmission: cash debit of ${cost} failed: {e}");
+            let _ = g.notify("Manual Transmission: Couldn't complete purchase from wallet cash.");
+            return;
+        }
+        let store_key = format!("{}{}", range::CAR_STORE_PREFIX, self.active_car_key);
+        self.car_boxes.insert(self.active_car_key.clone(), target & range::RS_BOTH);
+        let s = g.store();
+        let _ = s.set(&store_key, (target & range::RS_BOTH) as i64);
+        if self.range_policy == 0 {
+            self.range_policy = range::RS_AUTO;
+        }
+        self.refresh_active_range_mode();
+        range::reset_box();
+        self.save(g);
+        let _ = s.save();
+        let car = self.active_car_label();
+        let part = range::fit_short_label(target);
+        let price = range::format_dollars(cost);
+        viper::log!(
+            "manual-transmission: bought {part} for {car} (key={}, cost={price}, cash_before=${cash})",
+            self.active_car_key
+        );
+        let _ = g.notify(&format!("Manual Transmission: Installed {part} on {car} ({price})."));
+    }
+
+    /// v0.4.20: removes a purchased gearbox upgrade from the active car, restoring its stock fit.
+    fn remove_gearbox_upgrade(&mut self, g: &Game<'_>) {
+        if self.active_car_key.is_empty() || self.car_boxes.remove(&self.active_car_key).is_none() {
+            let _ = g.notify("Manual Transmission: No purchased gearbox upgrade on this vehicle.");
+            return;
+        }
+        let store_key = format!("{}{}", range::CAR_STORE_PREFIX, self.active_car_key);
+        let s = g.store();
+        let _ = s.remove(&store_key);
+        self.refresh_active_range_mode();
+        range::reset_box();
+        self.save(g);
+        let _ = s.save();
+        let car = self.active_car_label();
+        let stock = range::fit_short_label(self.active_default_fit);
+        viper::log!("manual-transmission: removed purchased gearbox upgrade on {car} (back to {stock})");
+        let _ = g.notify(&format!("Manual Transmission: Restored {car} to stock ({stock})."));
     }
 
     fn ensure_model_cache(&mut self, g: &Game<'_>) {
@@ -4491,8 +4839,12 @@ impl State {
         }
         self.model_cache_ready = true;
         for vm in g.vehicle_models() {
-            let label = vm.label().to_lowercase();
-            self.excluded_models.insert(vm.model.hash(), is_excluded_model_label(&label));
+            let label = vm.label();
+            let h = vm.model.hash();
+            self.excluded_models.insert(h, is_excluded_model_label(&label.to_lowercase()));
+            if !label.is_empty() {
+                self.model_names.insert(h, label);
+            }
         }
     }
 
@@ -4821,6 +5173,11 @@ impl State {
         // v0.4.19: a new car starts in high range (stock gearing) with the split low.
         range::reset_box();
         self.active_veh = None;
+        self.active_model = 0;
+        self.active_plate = None;
+        self.active_car_key.clear();
+        self.active_default_fit = 0;
+        self.refresh_active_range_mode();
         self.stalled = false;
         self.stall_accum_ms = 0;
         self.shift_cut_until = 0;
@@ -4961,6 +5318,9 @@ fn rearm(g: &Game<'_>, state: &Rc<RefCell<State>>, why: &str) {
 
 fn try_shift(g: &Game<'_>, state: &Rc<RefCell<State>>, delta: i8) {
     let now = sys::now_ms();
+    if bus::any_menu_blocking(now) {
+        return;
+    }
     let mut st = state.borrow_mut();
     if !st.enabled || !can_shift_now(now, st.last_shift_ms) {
         return;
@@ -5055,6 +5415,9 @@ fn try_shift(g: &Game<'_>, state: &Rc<RefCell<State>>, delta: i8) {
 
 fn shift_to_neutral(g: &Game<'_>, state: &Rc<RefCell<State>>) {
     let now = sys::now_ms();
+    if bus::any_menu_blocking(now) {
+        return;
+    }
     let mut st = state.borrow_mut();
     if !st.enabled || !can_shift_now(now, st.last_shift_ms) {
         return;
@@ -5078,6 +5441,9 @@ fn shift_to_neutral(g: &Game<'_>, state: &Rc<RefCell<State>>) {
 
 fn engage_clutch_latch(state: &Rc<RefCell<State>>) {
     let now = sys::now_ms();
+    if bus::any_menu_blocking(now) {
+        return;
+    }
     let mut st = state.borrow_mut();
     if st.enabled
         && !armed_clutch_block(st.auto_clutch_armed, st.ctrl_clutch, driver_armed_now(now))
@@ -5091,6 +5457,9 @@ fn engage_clutch_latch(state: &Rc<RefCell<State>>) {
 /// Switches between Manual gears and the Automatic selector (keybind `transmission_mode`, menu).
 /// The current gear carries over: Manual N -> Automatic N, a forward gear -> D, R -> R.
 fn toggle_trans_mode(g: &Game<'_>, state: &Rc<RefCell<State>>) {
+    if bus::any_menu_blocking(sys::now_ms()) {
+        return;
+    }
     let mut st = state.borrow_mut();
     if !st.enabled {
         return;
@@ -5103,20 +5472,24 @@ fn toggle_trans_mode(g: &Game<'_>, state: &Rc<RefCell<State>>) {
     let _ = g.notify(&format!("Manual Transmission: {label}"));
 }
 
-/// v0.4.19: the `range_mode` action (keyboard Y by default): Off -> Range -> Splitter -> Range +
-/// Splitter -> Off, saved, with a notification (the HUD gear label shows the new mode too).
+/// v0.4.20: the `range_mode` action (keyboard Y by default): Auto (Per Car) -> Off -> Range ->
+/// Splitter -> Range + Splitter -> Auto, saved, with a notification.
 fn cycle_range_mode(g: &Game<'_>, state: &Rc<RefCell<State>>) {
+    if bus::any_menu_blocking(sys::now_ms()) {
+        return;
+    }
     let mut st = state.borrow_mut();
     if !st.enabled {
         return;
     }
-    st.range_mode = range::next_mode(st.range_mode);
-    st.publish_range_settings();
+    st.range_policy = range::next_policy(st.range_policy);
+    st.refresh_active_range_mode();
     st.save(g);
-    let label = range::mode_label(st.range_mode);
+    let policy_lbl = range::policy_label(st.range_policy);
+    let eff_lbl = range::mode_label(st.range_mode);
     drop(st);
-    viper::log!("manual-transmission: range / splitter mode -> {label} (key)");
-    let _ = g.notify(&format!("Manual Transmission: Range / Splitter: {label}"));
+    viper::log!("manual-transmission: range / splitter policy -> {policy_lbl} (effective {eff_lbl}, key)");
+    let _ = g.notify(&format!("Manual Transmission: Range / Splitter: {policy_lbl}"));
 }
 
 fn apply_trans_mode_switch(st: &mut State) {
@@ -6634,6 +7007,23 @@ fn simulation_tick(g: &Game<'_>, state: &Rc<RefCell<State>>) -> Result<Flow> {
         // in Neutral / Park so it never creeps off on its own.
         let model = veh.model().map(|m| m.hash()).unwrap_or(0);
         st.active_model = model;
+        // v0.4.20: resolve the vehicle's factory default range/splitter fit, license plate, and
+        // any purchased per-car gearbox upgrade.
+        st.active_plate = read_vehicle_plate(veh.address());
+        st.active_car_key = range::car_store_key(model, st.active_plate.as_deref());
+        let veh_type = read_model_veh_type_label(model);
+        st.active_default_fit = range::default_fit(model, veh_type);
+        range::reset_box();
+        st.refresh_active_range_mode();
+        viper::log!(
+            "manual-transmission: vehicle {} ({model:#018x}) type={veh_type:#010x} plate={} default={} installed={} policy={} -> {}",
+            st.active_car_label(),
+            st.active_plate.as_deref().unwrap_or("<none>"),
+            range::fit_short_label(st.active_default_fit),
+            st.active_installed_fit().map_or("none", range::fit_short_label),
+            range::policy_label(st.range_policy),
+            range::mode_label(st.range_mode)
+        );
         let mut remembered = st.remembered.remove(&veh_key);
         if let Some((k, r)) = st.pending_exit {
             if k == veh_key {
@@ -6695,6 +7085,21 @@ fn simulation_tick(g: &Game<'_>, state: &Rc<RefCell<State>>) -> Result<Flow> {
                 TARGET_CTRL_PTR.store(ctrl, Ordering::Release);
             }
         }
+        // If the vehicle's license plate streamed in after we entered it, update the car key and
+        // re-check any persisted per-car upgrade once.
+        if st.active_plate.is_none() && st.active_model != 0 {
+            if let Some(plate) = read_vehicle_plate(veh.address()) {
+                st.active_plate = Some(plate);
+                st.active_car_key = range::car_store_key(st.active_model, st.active_plate.as_deref());
+                st.refresh_active_range_mode();
+                viper::log!(
+                    "manual-transmission: vehicle plate resolved for {} (installed={} -> {})",
+                    st.active_car_label(),
+                    st.active_installed_fit().map_or("none", range::fit_short_label),
+                    range::mode_label(st.range_mode)
+                );
+            }
+        }
     }
     HOOK_FWD_SPEED_BITS.store(fwd_speed.to_bits(), Ordering::Relaxed);
     HOOK_FWD_Z_BITS.store(fwd.z.to_bits(), Ordering::Relaxed);
@@ -6703,49 +7108,62 @@ fn simulation_tick(g: &Game<'_>, state: &Rc<RefCell<State>>) -> Result<Flow> {
     // (VIper's `Hotkeys` requires exact modifier match, so holding Left Shift for clutch
     // would otherwise swallow user-rebound `shift_up`/`shift_down`/`neutral` keys that don't
     // already have a `Shift+<key>` chord).
+    // v0.4.20: block ALL keyboard driving/shifting/clutch reads while any VIper mod menu is open.
+    let menu_blocking = bus::any_menu_blocking(now);
     let action_shifted = st.action_shifted_this_tick;
     st.action_shifted_this_tick = false;
 
-    let kb = read_game_keyboard();
-    let shift_down = State::is_shift_down(&kb);
-    let bypass_up_now = st.shift_up_bypass_keys.iter().any(|&k| kb.is_down(k));
-    let bypass_down_now = st.shift_down_bypass_keys.iter().any(|&k| kb.is_down(k));
-    let bypass_neutral_now = st.neutral_bypass_keys.iter().any(|&k| kb.is_down(k));
+    let kb = if menu_blocking {
+        keys::KeyTable([0u8; 256])
+    } else {
+        read_game_keyboard()
+    };
+    let shift_down = !menu_blocking && State::is_shift_down(&kb);
+    let bypass_up_now = !menu_blocking && st.shift_up_bypass_keys.iter().any(|&k| kb.is_down(k));
+    let bypass_down_now = !menu_blocking && st.shift_down_bypass_keys.iter().any(|&k| kb.is_down(k));
+    let bypass_neutral_now = !menu_blocking && st.neutral_bypass_keys.iter().any(|&k| kb.is_down(k));
 
-    let bypass_up_edge = should_trigger_shift_bypass(
-        shift_down,
-        bypass_up_now,
-        st.prev_bypass_up,
-        action_shifted,
-        now,
-        st.last_shift_ms,
-    );
-    let bypass_down_edge = should_trigger_shift_bypass(
-        shift_down,
-        bypass_down_now,
-        st.prev_bypass_down,
-        action_shifted,
-        now,
-        st.last_shift_ms,
-    );
-    let bypass_neutral_edge = should_trigger_shift_bypass(
-        shift_down,
-        bypass_neutral_now,
-        st.prev_bypass_neutral,
-        action_shifted,
-        now,
-        st.last_shift_ms,
-    );
+    let bypass_up_edge = !menu_blocking
+        && should_trigger_shift_bypass(
+            shift_down,
+            bypass_up_now,
+            st.prev_bypass_up,
+            action_shifted,
+            now,
+            st.last_shift_ms,
+        );
+    let bypass_down_edge = !menu_blocking
+        && should_trigger_shift_bypass(
+            shift_down,
+            bypass_down_now,
+            st.prev_bypass_down,
+            action_shifted,
+            now,
+            st.last_shift_ms,
+        );
+    let bypass_neutral_edge = !menu_blocking
+        && should_trigger_shift_bypass(
+            shift_down,
+            bypass_neutral_now,
+            st.prev_bypass_neutral,
+            action_shifted,
+            now,
+            st.last_shift_ms,
+        );
     st.prev_bypass_up = bypass_up_now;
     st.prev_bypass_down = bypass_down_now;
     st.prev_bypass_neutral = bypass_neutral_now;
 
     // Optional in-game Keyboard Preset (`E/Q`, `R/F`, `Num+/Num-`) works with or without Shift held.
-    let (kb_preset_up_now, kb_preset_down_now) = match st.kb_preset.shift_keys() {
-        Some((up_k, down_k)) => (kb.is_down(up_k), kb.is_down(down_k)),
-        None => (false, false),
+    let (kb_preset_up_now, kb_preset_down_now) = if menu_blocking {
+        (false, false)
+    } else {
+        match st.kb_preset.shift_keys() {
+            Some((up_k, down_k)) => (kb.is_down(up_k), kb.is_down(down_k)),
+            None => (false, false),
+        }
     };
-    let preset_can_shift = !action_shifted && can_shift_now(now, st.last_shift_ms);
+    let preset_can_shift = !menu_blocking && !action_shifted && can_shift_now(now, st.last_shift_ms);
     let kb_preset_up_edge = preset_can_shift && kb_preset_up_now && !st.prev_kb_preset_up;
     let kb_preset_down_edge = preset_can_shift && kb_preset_down_now && !st.prev_kb_preset_down;
     st.prev_kb_preset_up = kb_preset_up_now;
@@ -6818,7 +7236,8 @@ fn simulation_tick(g: &Game<'_>, state: &Rc<RefCell<State>>) -> Result<Flow> {
         suppress_controller_conflicts_raw(eff_ctrl_preset, suppress_up, suppress_down, eff_ctrl_clutch, ctx);
         (up_e, down_e)
     };
-    let clutch_held = if armed_block
+    let clutch_held = if menu_blocking
+        || armed_block
         || auto_mode
         || HOOK_CLUTCH_PRESS_IGNORED.load(Ordering::Acquire)
     {
@@ -6949,21 +7368,28 @@ fn simulation_tick(g: &Game<'_>, state: &Rc<RefCell<State>>) -> Result<Flow> {
         }
     }
     // v0.4.15: range box / splitter presses (polled at 60 Hz by the physics hook, here otherwise).
-    if !physics_ctrl_active {
-        poll_range_split_raw(now, auto_mode, st.ctrl_preset, pad_state.buttons);
-    }
-    apply_range_split_presses(&mut st, now, clutch_held, eff_clutch_mode, auto_mode);
-    // v0.4.19: mode-cycle pad presses (the `range_mode` key cycles at once, see `cycle_range_mode`).
-    let cycles = range::RS_PENDING_CYCLE.swap(0, Ordering::AcqRel);
-    if cycles > 0 && st.enabled {
-        for _ in 0..cycles.min(3) {
-            st.range_mode = range::next_mode(st.range_mode);
+    if menu_blocking {
+        range::RS_PENDING_RANGE.store(0, Ordering::Relaxed);
+        range::RS_PENDING_SPLIT.store(0, Ordering::Relaxed);
+        range::RS_PENDING_CYCLE.store(0, Ordering::Relaxed);
+    } else {
+        if !physics_ctrl_active {
+            poll_range_split_raw(now, auto_mode, st.ctrl_preset, pad_state.buttons);
         }
-        st.publish_range_settings();
-        st.save(g);
-        let label = range::mode_label(st.range_mode);
-        viper::log!("manual-transmission: range / splitter mode -> {label} (pad)");
-        let _ = g.notify(&format!("Manual Transmission: Range / Splitter: {label}"));
+        apply_range_split_presses(&mut st, now, clutch_held, eff_clutch_mode, auto_mode);
+        // v0.4.20: mode-cycle pad presses cycle `range_policy` (Auto / Off / Range / Splitter / Both).
+        let cycles = range::RS_PENDING_CYCLE.swap(0, Ordering::AcqRel);
+        if cycles > 0 && st.enabled {
+            for _ in 0..cycles.min(4) {
+                st.range_policy = range::next_policy(st.range_policy);
+            }
+            st.refresh_active_range_mode();
+            st.save(g);
+            let policy_lbl = range::policy_label(st.range_policy);
+            let eff_lbl = range::mode_label(st.range_mode);
+            viper::log!("manual-transmission: range / splitter policy -> {policy_lbl} (effective {eff_lbl}, pad)");
+            let _ = g.notify(&format!("Manual Transmission: Range / Splitter: {policy_lbl}"));
+        }
     }
     HOOK_LOGICAL_GEAR.store(st.gear as i32, Ordering::Relaxed);
     HOOK_AUTO_SEL.store(st.auto_sel as u8, Ordering::Relaxed);
@@ -7004,18 +7430,25 @@ fn simulation_tick(g: &Game<'_>, state: &Rc<RefCell<State>>) -> Result<Flow> {
     // Include `INPUT_FRONTEND_RT` / `INPUT_FRONTEND_LT` (never disabled because all disables use
     // `also_related = false`) alongside `W` and hardware `RT`/`LT` so DualSense free-revving &
     // stall restart work smoothly even while `INPUT_VEH_ACCELERATE` is continuously disabled!
-    let ctrl_throttle_in =
-        game_throttle_value(|c| controls::value(g, c).max(controls::raw_value(g, c)));
-    let throttle_in = resolve_free_rev_throttle(
-        ctrl_throttle_in,
-        kb.is_down(Key::W),
-        pad_rt,
-    );
-    let brake_in = controls::value(g, CTRL_VEH_BRAKE)
-        .max(controls::value(g, CTRL_FRONTEND_LT))
-        .clamp(0.0, 1.0)
-        .max(pad_lt);
-    let handbrake = controls::pressed(g, CTRL_VEH_HANDBRAKE);
+    let ctrl_throttle_in = if menu_blocking {
+        0.0
+    } else {
+        game_throttle_value(|c| controls::value(g, c).max(controls::raw_value(g, c)))
+    };
+    let throttle_in = if menu_blocking {
+        0.0
+    } else {
+        resolve_free_rev_throttle(ctrl_throttle_in, kb.is_down(Key::W), pad_rt)
+    };
+    let brake_in = if menu_blocking {
+        0.0
+    } else {
+        controls::value(g, CTRL_VEH_BRAKE)
+            .max(controls::value(g, CTRL_FRONTEND_LT))
+            .clamp(0.0, 1.0)
+            .max(pad_lt)
+    };
+    let handbrake = !menu_blocking && controls::pressed(g, CTRL_VEH_HANDBRAKE);
 
     // Handle stalled engine restart.
     if st.stalled {
@@ -7516,13 +7949,14 @@ fn simulation_tick(g: &Game<'_>, state: &Rc<RefCell<State>>) -> Result<Flow> {
         }
     }
 
-    // v0.4.19: Jake brake sound (the game's exhaust backfire about once a second while it brakes)
+    // v0.4.20: Jake brake sound (louder, layered exhaust backfire pulses while it brakes)
     // and one log line per brake with the speed it took off.
     {
         let jake_on = HOOK_JAKE_ACTIVE.load(Ordering::Acquire);
         if jake_on {
             if !st.jake_was_active {
                 st.jake_pops = 0;
+                st.jake_last_pop_ms = 0;
                 viper::log!(
                     "manual-transmission: jake brake on: {} gear={} rpm={:.0} speed={:.1} m/s",
                     st.jake_brake.label(),
@@ -7531,10 +7965,11 @@ fn simulation_tick(g: &Game<'_>, state: &Rc<RefCell<State>>) -> Result<Flow> {
                     f32::from_bits(HOOK_JAKE_START_SPEED_BITS.load(Ordering::Relaxed))
                 );
             }
-            if st.jake_sound && now.saturating_sub(st.jake_last_pop_ms) >= JAKE_POP_MS {
+            if st.jake_sound && (st.jake_last_pop_ms == 0 || now.saturating_sub(st.jake_last_pop_ms) >= JAKE_POP_MS) {
                 st.jake_last_pop_ms = now;
-                if trigger_exhaust_backfire(veh.address()) {
-                    st.jake_pops += 1;
+                let layers = trigger_jake_backfire(veh.address());
+                if layers > 0 {
+                    st.jake_pops = st.jake_pops.saturating_add(layers);
                 }
             }
         } else if st.jake_was_active {
@@ -7713,9 +8148,58 @@ impl MtMenu {
             Item::SmokeIntensity => Row::action("Smoke Intensity")
                     .detail(format!("{}%", st.smoke_intensity))
                     .description("Scales the roll-coal smoke (25% to 200%). Above 100% the smoke reaches full at a lower engine load"),
-            Item::RangeSplit => Row::action("Range / Splitter")
-                .detail(range::mode_label(st.range_mode))
-                .description("Truck-style gearbox. Range: the range key / button switches High (your car's normal gearing) and Low (a 2.25:1 reduction on every gear: shorter gears, more pulling power, lower top speed, like a 4x4's low range). Splitter: its key / button splits each gear into a low and a high half step. HUD shows H3 / L3 / 4+. Keys: range (L), splitter (K), range_mode (Y) cycles Off / Range / Splitter / Both, all rebindable in Key Bindings. Off: the gearbox is unchanged"),
+            Item::RangeSplit => {
+                let detail = if st.range_policy == range::RS_AUTO {
+                    if st.active_veh.is_some() {
+                        format!("Auto ({})", range::fit_short_label(st.range_mode))
+                    } else {
+                        String::from("Auto (Per Car)")
+                    }
+                } else {
+                    String::from(range::policy_label(st.range_policy))
+                };
+                Row::action("Range / Splitter")
+                    .detail(detail)
+                    .description("Auto (Per Car): off-roaders & pickups come with Range, heavy trucks (Packer, Hauler, Biff, Rubble, Guardian TX2) come with Splitter, Phantom comes with Both, and any car keeps upgrades you buy in Buy Gearbox Upgrade. Cycle to force Off / Range / Splitter / Both globally. Keys: range (L), splitter (K), range_mode (Y)")
+            }
+            Item::GearboxShop => {
+                let detail = if st.active_veh.is_some() {
+                    let fit = range::fit_short_label(st.active_fitted_box());
+                    if st.active_installed_fit().is_some() {
+                        format!("{fit} (Installed)")
+                    } else {
+                        format!("{fit} (Stock)")
+                    }
+                } else {
+                    String::from("Not in car")
+                };
+                Row::submenu("Buy Gearbox Upgrade (This Car)")
+                    .detail(detail)
+                    .description("Buy and install Range, Splitter, or Range + Splitter on your current vehicle using wallet cash. Saved per vehicle (model + license plate) across reloads and re-streaming")
+            }
+            Item::BuyRange => {
+                let (detail, desc) = shop_row_text(&st, range::RS_RANGE);
+                Row::action("Install Range Box (High / Low)").detail(detail).description(desc)
+            }
+            Item::BuySplitter => {
+                let (detail, desc) = shop_row_text(&st, range::RS_SPLIT);
+                Row::action("Install Splitter").detail(detail).description(desc)
+            }
+            Item::BuyBoth => {
+                let (detail, desc) = shop_row_text(&st, range::RS_BOTH);
+                Row::action("Install Range + Splitter").detail(detail).description(desc)
+            }
+            Item::RemoveUpgrade => {
+                let has_bought = st.active_veh.is_some() && st.active_installed_fit().is_some();
+                let detail = if has_bought {
+                    format!("Back to {}", range::fit_short_label(st.active_default_fit))
+                } else {
+                    String::from("Stock")
+                };
+                Row::action("Restore Stock Gearbox")
+                    .detail(detail)
+                    .description("Remove a purchased Range / Splitter upgrade from this vehicle and return to its factory fit (free)")
+            }
             Item::RangeNoClutch => Row::toggle("Range Shift Without Clutch", st.range_no_clutch)
                 .description("Off: with Manual Clutch the range only changes with the clutch in or in Neutral (otherwise GRIND). On: it changes any time. Auto Clutch always dips the clutch for it. The splitter never needs the clutch"),
             Item::RangePad => Row::action("Range Button")
@@ -7726,12 +8210,12 @@ impl MtMenu {
                 .description("Controller button for the splitter (with Range / Splitter on). D-Pad Down is skipped while the shift preset is D-Pad Up / Down"),
             Item::CyclePad => Row::action("Range Mode Button")
                 .detail(st.cycle_pad.label())
-                .description("Controller button that cycles Range / Splitter (Off, Range, Splitter, Range + Splitter), like the range_mode key (Y). Off by default; it can't share the Range or Splitter button, and D-Pad Down is skipped while the shift preset is D-Pad Up / Down"),
+                .description("Controller button that cycles Range / Splitter (Auto, Off, Range, Splitter, Range + Splitter), like the range_mode key (Y). Off by default; it can't share the Range or Splitter button, and D-Pad Down is skipped while the shift preset is D-Pad Up / Down"),
             Item::JakeBrake => Row::action("Jake Brake")
                 .detail(st.jake_brake.label())
-                .description("Truck-style compression (Jake) brake: strong engine braking when you lift off the throttle in gear with the clutch out, above about a third of the rev range, fading out at walking pace. Stacks with Engine Braking; strongest in low gears and at high revs (downshift to brake harder). Off / Light / Medium / Strong"),
+                .description("Truck-style compression (Jake) brake: strong engine braking when you lift off the throttle in gear with the clutch out. Engages above 30% revs and holds down to 24% revs (no on/off flicker), fading out at walking pace. Stacks with Engine Braking; strongest in low gears and at high revs. Off / Light / Medium / Strong"),
             Item::JakeSound => Row::toggle("Jake Brake Sound", st.jake_sound)
-                .description("While the Jake brake is working, the game's exhaust backfire pops about once a second (the game has no dedicated engine-brake sound; its backfire one-shot has a built-in one-second cooldown)"),
+                .description("While the Jake brake is working, fires louder, layered exhaust backfire pulses (+12 dB, 2 layers every ~0.4 s)"),
             Item::ProbeControls => Row::toggle("Log Controls", PROBE_CONTROLS.load(Ordering::Relaxed))
                 .description("Writes which game controls read as held to the mod's log whenever they change (for bug reports about buttons). Not saved: off at the next start"),
             Item::Status => Row::action("Status")
@@ -7762,11 +8246,50 @@ impl MtMenu {
     }
 
     fn build_page(&self, page: u32) -> Page {
-        let title = match GROUPS.iter().find(|(p, _)| *p == page) {
-            Some((_, t)) => String::from(*t),
-            None => format!("Manual Transmission v{}", MOD_VERSION),
+        let title = if page == PAGE_SHOP {
+            String::from("Buy Gearbox Upgrade")
+        } else {
+            match GROUPS.iter().find(|(p, _)| *p == page) {
+                Some((_, t)) => String::from(*t),
+                None => format!("Manual Transmission v{}", MOD_VERSION),
+            }
         };
         Page::new(page, title, self.build_rows(page))
+    }
+}
+
+/// Formats the right-hand detail & footer description for a `PAGE_SHOP` purchase row.
+fn shop_row_text(st: &State, target: u8) -> (String, String) {
+    if st.active_veh.is_none() || st.active_model == 0 {
+        return (
+            String::from("Get in car"),
+            String::from("Get into a ground vehicle to buy and install a persistent gearbox upgrade on it."),
+        );
+    }
+    let cur = st.active_fitted_box();
+    let car = st.active_car_label();
+    let part = range::fit_short_label(target);
+    match range::upgrade_cost(cur, target) {
+        None => {
+            let tag = if st.active_installed_fit().is_some() {
+                "Installed"
+            } else {
+                "Stock"
+            };
+            (
+                String::from(tag),
+                format!("{car} already has {part} fitted ({tag})."),
+            )
+        }
+        Some(cost) => {
+            let price = range::format_dollars(cost);
+            (
+                price.clone(),
+                format!(
+                    "Buy {part} for {car} ({price} from wallet cash). Remembered per vehicle (model + plate) across reloads and re-streaming."
+                ),
+            )
+        }
     }
 }
 
@@ -7782,10 +8305,10 @@ impl MenuHandler for MtMenu {
     }
 
     fn tick(&mut self, _g: &Game<'_>, menu: &mut Menu) {
-        // The Debug page's Status row shows live values.
+        // Keep live-status pages (Debug, Gearbox, Shop) current while open.
         if let Some(page) = menu.page_mut() {
-            if page.id == PAGE_DEBUG {
-                let rows = self.build_rows(PAGE_DEBUG);
+            if matches!(page.id, PAGE_DEBUG | PAGE_GEARBOX | PAGE_SHOP) {
+                let rows = self.build_rows(page.id);
                 if rows != page.rows {
                     page.set_rows(rows);
                 }
@@ -7797,6 +8320,12 @@ impl MenuHandler for MtMenu {
         if let Event::Selected { page: PAGE_MAIN, row } = ev {
             if let Some((page, _)) = group_at(row) {
                 menu.push(self.build_page(page));
+                return Ok(());
+            }
+        }
+        if let Event::Selected { page: PAGE_GEARBOX, row } = ev {
+            if item_at(PAGE_GEARBOX, row) == Some(Item::GearboxShop) {
+                menu.push(self.build_page(PAGE_SHOP));
                 return Ok(());
             }
         }
@@ -7941,8 +8470,20 @@ impl MenuHandler for MtMenu {
                         st.start_gear = st.start_gear.toggle();
                     }
                     Some(Item::RangeSplit) => {
-                        st.range_mode = range::next_mode(st.range_mode);
-                        st.publish_range_settings();
+                        st.range_policy = range::next_policy(st.range_policy);
+                        st.refresh_active_range_mode();
+                    }
+                    Some(Item::BuyRange) => {
+                        st.buy_gearbox_upgrade(g, range::RS_RANGE);
+                    }
+                    Some(Item::BuySplitter) => {
+                        st.buy_gearbox_upgrade(g, range::RS_SPLIT);
+                    }
+                    Some(Item::BuyBoth) => {
+                        st.buy_gearbox_upgrade(g, range::RS_BOTH);
+                    }
+                    Some(Item::RemoveUpgrade) => {
+                        st.remove_gearbox_upgrade(g);
                     }
                     Some(Item::RangePad) => {
                         st.range_pad = st
@@ -8082,11 +8623,15 @@ fn register(m: &mut Mod) {
     // v0.4.17: the range box / splitter keys are VIper actions too (0.4.15 read them from the
     // keyboard table itself); presses are applied by the next tick, like the pad buttons.
     m.action("range", Key::L, |_g| {
-        range::queue_key_press(true);
+        if !bus::any_menu_blocking(sys::now_ms()) {
+            range::queue_key_press(true);
+        }
         Ok(())
     });
     m.action("splitter", Key::K, |_g| {
-        range::queue_key_press(false);
+        if !bus::any_menu_blocking(sys::now_ms()) {
+            range::queue_key_press(false);
+        }
         Ok(())
     });
     // v0.4.19: cycles the range / splitter mode (Off, Range, Splitter, Both).
@@ -8152,13 +8697,15 @@ fn register(m: &mut Mod) {
                 });
             }
             viper::log!(
-                "manual-transmission v{}: gearbox hooked={}, ctrl_hook={}, sound_hook={}, smoke_hook={}, backfire_ok={} (trans_ok={}, eng_ok={}, ctrl_ok={}, lg_ok={})",
+                "manual-transmission v{}: gearbox hooked={}, ctrl_hook={}, sound_hook={}, smoke_hook={}, backfire_ok={}, jake_audio_ok={}, plate_ok={} (trans_ok={}, eng_ok={}, ctrl_ok={}, lg_ok={})",
                 MOD_VERSION,
                 hook_msg,
                 ctrl_hook_msg,
                 sound_hook_msg,
                 smoke_hook_msg,
                 exhaust_event_verified(),
+                jake_audio_verified(),
+                plate_comp_verified(),
                 transmission_verified(),
                 engine_comp_verified(),
                 vehicle_control_verified(),
@@ -8212,29 +8759,46 @@ mod tests {
     #[test]
     fn jake_brake_only_off_throttle_in_gear_above_its_revs_and_speed() {
         use JakeBrakeMode::*;
-        let d = |m, g, rev, spd, thr, hb, air, st| compute_jake_decel(m, g, rev, spd, thr, hb, air, st, 1000);
+        let d = |m, g, rev, spd, thr, hb, air, st, was| {
+            compute_jake_decel(m, g, rev, spd, thr, hb, air, st, 1000, was)
+        };
         // Off by default and when switched off.
         assert_eq!(JakeBrakeMode::from_i64(0), Off);
-        assert_eq!(d(Off, 3, 0.9, 20.0, 0.0, false, false, false), 0.0);
-        let on = d(Medium, 3, 0.9, 20.0, 0.0, false, false, false);
+        assert_eq!(d(Off, 3, 0.9, 20.0, 0.0, false, false, false, false), 0.0);
+        let on = d(Medium, 3, 0.9, 20.0, 0.0, false, false, false, false);
         assert!(on > 1.5 && on < 2.6, "{on}");
         // Throttle, Neutral / Reverse, handbrake, airborne, stalled, low revs, crawling: nothing.
-        assert_eq!(d(Medium, 3, 0.9, 20.0, 0.2, false, false, false), 0.0);
-        assert_eq!(d(Medium, 0, 0.9, 20.0, 0.0, false, false, false), 0.0);
-        assert_eq!(d(Medium, -1, 0.9, 20.0, 0.0, false, false, false), 0.0);
-        assert_eq!(d(Medium, 3, 0.9, 20.0, 0.0, true, false, false), 0.0);
-        assert_eq!(d(Medium, 3, 0.9, 20.0, 0.0, false, true, false), 0.0);
-        assert_eq!(d(Medium, 3, 0.9, 20.0, 0.0, false, false, true), 0.0);
-        assert_eq!(d(Medium, 3, 0.2, 20.0, 0.0, false, false, false), 0.0);
-        assert_eq!(d(Medium, 3, 0.9, 2.0, 0.0, false, false, false), 0.0);
+        assert_eq!(d(Medium, 3, 0.9, 20.0, 0.2, false, false, false, false), 0.0);
+        assert_eq!(d(Medium, 0, 0.9, 20.0, 0.0, false, false, false, false), 0.0);
+        assert_eq!(d(Medium, -1, 0.9, 20.0, 0.0, false, false, false, false), 0.0);
+        assert_eq!(d(Medium, 3, 0.9, 20.0, 0.0, true, false, false, false), 0.0);
+        assert_eq!(d(Medium, 3, 0.9, 20.0, 0.0, false, true, false, false), 0.0);
+        assert_eq!(d(Medium, 3, 0.9, 20.0, 0.0, false, false, true, false), 0.0);
+        assert_eq!(d(Medium, 3, 0.2, 20.0, 0.0, false, false, false, false), 0.0);
+        assert_eq!(d(Medium, 3, 0.9, 2.0, 0.0, false, false, false, false), 0.0);
+        // v0.4.20 hysteresis: off until >= 30% revs, stays on down to 24% revs, off below 24%.
+        assert_eq!(d(Medium, 3, 0.29, 20.0, 0.0, false, false, false, false), 0.0);
+        assert!(d(Medium, 3, 0.30, 20.0, 0.0, false, false, false, false) > 0.0);
+        assert!(d(Medium, 3, 0.27, 20.0, 0.0, false, false, false, true) > 0.0);
+        assert!(d(Medium, 3, 0.24, 20.0, 0.0, false, false, false, true) > 0.0);
+        assert_eq!(d(Medium, 3, 0.239, 20.0, 0.0, false, false, false, true), 0.0);
         // Stronger with revs, in lower gears and with the strength setting.
-        assert!(d(Medium, 3, 1.0, 20.0, 0.0, false, false, false) > d(Medium, 3, 0.5, 20.0, 0.0, false, false, false));
-        assert!(d(Medium, 2, 0.8, 20.0, 0.0, false, false, false) > d(Medium, 6, 0.8, 20.0, 0.0, false, false, false));
-        assert!(d(Light, 3, 0.8, 20.0, 0.0, false, false, false) < on && on < d(Strong, 3, 0.9, 20.0, 0.0, false, false, false));
+        assert!(
+            d(Medium, 3, 1.0, 20.0, 0.0, false, false, false, false)
+                > d(Medium, 3, 0.5, 20.0, 0.0, false, false, false, false)
+        );
+        assert!(
+            d(Medium, 2, 0.8, 20.0, 0.0, false, false, false, false)
+                > d(Medium, 6, 0.8, 20.0, 0.0, false, false, false, false)
+        );
+        assert!(
+            d(Light, 3, 0.8, 20.0, 0.0, false, false, false, false) < on
+                && on < d(Strong, 3, 0.9, 20.0, 0.0, false, false, false, false)
+        );
         // Ramps in over JAKE_RAMP_MS.
-        assert_eq!(compute_jake_decel(Strong, 2, 0.9, 20.0, 0.0, false, false, false, 0), 0.0);
-        let half = compute_jake_decel(Strong, 2, 0.9, 20.0, 0.0, false, false, false, JAKE_RAMP_MS / 2);
-        let full = compute_jake_decel(Strong, 2, 0.9, 20.0, 0.0, false, false, false, JAKE_RAMP_MS);
+        assert_eq!(compute_jake_decel(Strong, 2, 0.9, 20.0, 0.0, false, false, false, 0, false), 0.0);
+        let half = compute_jake_decel(Strong, 2, 0.9, 20.0, 0.0, false, false, false, JAKE_RAMP_MS / 2, true);
+        let full = compute_jake_decel(Strong, 2, 0.9, 20.0, 0.0, false, false, false, JAKE_RAMP_MS, true);
         assert!((half * 2.0 - full).abs() < 1e-4);
         assert_eq!(Strong.next(), Off);
         assert_eq!(JakeBrakeMode::parse("\"Strong\""), Some(Strong));
@@ -8250,10 +8814,11 @@ mod tests {
             Item::LaunchBite, Item::StallEngine, Item::KbPreset, Item::CtrlPreset, Item::CtrlClutch,
             Item::ResetNeutral, Item::TransMode, Item::StartGear, Item::FreeRevPops, Item::RollCoal,
             Item::SmokeIntensity, Item::ProbeControls, Item::Status, Item::RangeSplit,
+            Item::GearboxShop, Item::BuyRange, Item::BuySplitter, Item::BuyBoth, Item::RemoveUpgrade,
             Item::RangeNoClutch, Item::RangePad, Item::SplitPad, Item::CyclePad, Item::JakeBrake,
             Item::JakeSound,
         ];
-        let pages = [PAGE_MAIN, PAGE_GEARBOX, PAGE_CLUTCH, PAGE_CONTROLLER, PAGE_SOUND, PAGE_HUD, PAGE_DEBUG];
+        let pages = [PAGE_MAIN, PAGE_GEARBOX, PAGE_SHOP, PAGE_CLUTCH, PAGE_CONTROLLER, PAGE_SOUND, PAGE_HUD, PAGE_DEBUG];
         for item in all {
             let n: usize = pages.iter().map(|&p| page_items(p).iter().filter(|&&i| i == item).count()).sum();
             assert_eq!(n, 1, "{item:?} shown {n} times");

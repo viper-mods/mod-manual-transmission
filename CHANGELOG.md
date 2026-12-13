@@ -1,5 +1,43 @@
 # Changelog
 
+## v0.4.20
+
+- **New: automatic per-vehicle Range / Splitter fit (`Auto (Per Car)`, now the default mode).**
+  Instead of turning Range / Splitter on globally for every car, the mod now fits the right
+  gearbox to each vehicle out of the box (and you can still override it globally to Off / Range /
+  Splitter / Range + Splitter at any time in Gearbox & Shifting -> Range / Splitter or with the
+  Range Mode key `Y`):
+  - **Range box (High / Low)** by default on off-roaders and pickups (every vehicle with the
+    game's Off-Road Vehicle or Pickup type label, plus dedicated 4x4 SUVs: Kamacho, Mesa, '82
+    Crawler, '95 Hellion, Dubsta, '70 Riata, and '92 Patriot).
+  - **Splitter** by default on heavy trucks: Packer, Hauler, Biff, Rubble, and Guardian TX2.
+  - **Range + Splitter** by default on the '81 Phantom Custom.
+  - **Stock (Off)** on regular road cars until you buy an upgrade for that car.
+  - Verified in game: Sandking XL and Kamacho start with Range, Packer with Splitter, '81 Phantom
+    Custom with Range + Splitter, and Banshee / Comet S2 with Stock.
+- **New: buy & install gearbox upgrades per car (Gearbox & Shifting -> Buy Gearbox Upgrade).**
+  Range (`$2,500`), Splitter (`$3,500`), and Range + Splitter (`$5,000`, with credit for an
+  already-fitted Range or Splitter) can be bought with in-game wallet cash and are saved per car by
+  model + license plate in `store.txt`, surviving save/load and vehicle re-streaming. Two cars of
+  the same model keep separate upgrades; you can also remove a purchased upgrade to return a car
+  to its stock fit. Verified in game: bought Range (`$2,500`) and upgraded to Range + Splitter
+  (`+$2,500` credit, cash deducted `$10,000 -> $7,500 -> $5,000`) on one Banshee (`CR511X`),
+  confirmed a second Banshee (`DP557B`) stayed Stock, and confirmed re-entering `CR511X` restored
+  its saved Range + Splitter.
+- **Fixed: Jake brake on/off flicker around the rev threshold.** Added rev hysteresis: the Jake
+  brake now engages at or above 30% revs and stays smoothly engaged down to 24% revs instead of
+  toggling on and off near the cutoff.
+- **Improved: louder, layered Jake brake backfire.** While the Jake brake is working, the mod now
+  triggers the engine's backfire one-shot directly with `+12 dB` requested volume and 2x layered
+  shots every 420 ms (past the stock 1-per-second cooldown), with automatic fallback to the stock
+  trigger if signatures ever differ. Measured in game (Comet S2, 1st gear, Strong): one clean
+  2,541 ms Jake brake pull from 16.4 down to 5.6 m/s (`4.23 m/s^2` total, `2.55 m/s^2` from the
+  Jake brake) with 10 boosted layered exhaust pops and zero flicker.
+- **Fixed: keyboard inputs leaking while a mod menu is open.** All Manual Transmission keyboard
+  actions (shifting, clutch, Neutral, range/splitter, mode cycling) and raw keyboard throttle/shift
+  reads are now blocked whenever Manual Transmission's menu or any other VIper mod menu is open,
+  and cached throttle/brake/handbrake state is cleared while menus are open.
+
 ## v0.4.19
 
 - **Fixed: the range box had High and Low the wrong way round.** In High the car barely moved:
