@@ -60,9 +60,21 @@ pub const OFFROAD_4X4_MODELS: &[u64] = &[
 pub const PRICE_RANGE: u32 = 2_500;
 pub const PRICE_SPLITTER: u32 = 3_500;
 pub const PRICE_BOTH: u32 = 5_000;
+/// v0.4.21 shop price (in-game cash) for installing a Jake brake on a vehicle without one by default.
+pub const PRICE_JAKE_BRAKE: u32 = 2_000;
 
 /// Store key prefix for per-vehicle purchased gearbox upgrades (`mt.car.<key> = 1|2|3`).
 pub const CAR_STORE_PREFIX: &str = "mt.car.";
+/// v0.4.21 store key prefix for per-vehicle purchased Jake brake (`mt.jake_car.<key> = 1`).
+pub const JAKE_CAR_STORE_PREFIX: &str = "mt.jake_car.";
+
+/// v0.4.21 Jake brake availability policy:
+/// - `JAKE_POLICY_OFF` (0): disabled on every vehicle.
+/// - `JAKE_POLICY_ALWAYS` (1): forced on for every vehicle.
+/// - `JAKE_POLICY_AUTO` (2, default): factory trucks & Phantom + vehicles where Jake Brake was bought.
+pub const JAKE_POLICY_OFF: u8 = 0;
+pub const JAKE_POLICY_ALWAYS: u8 = 1;
+pub const JAKE_POLICY_AUTO: u8 = 2;
 
 /// Which parts are on (`RS_*` bits; 0 = the feature is off and nothing below changes anything).
 pub static RS_MODE: AtomicU8 = AtomicU8::new(0);
@@ -295,6 +307,62 @@ pub fn resolve_effective_mode(policy: u8, default_fit: u8, installed: Option<u8>
         installed.unwrap_or(default_fit) & RS_BOTH
     } else {
         policy & RS_BOTH
+    }
+}
+
+/// v0.4.21 default Jake brake fit: every vehicle fitted with a Splitter or Range + Splitter by
+/// default (Packer, Hauler, Biff, Rubble, Guardian TX2, and '81 Phantom Custom) comes with a Jake
+/// brake from the factory; all other vehicles do not until bought.
+pub fn default_jake_fit(model_hash: u64) -> bool {
+    model_hash == MODEL_PHANTOM || SPLITTER_TRUCK_MODELS.contains(&model_hash)
+}
+
+/// Menu / config label of a Jake brake policy (`JAKE_POLICY_*`).
+pub fn jake_policy_label(policy: u8) -> &'static str {
+    match policy {
+        JAKE_POLICY_AUTO => "Auto (Per Car)",
+        JAKE_POLICY_ALWAYS => "Always On",
+        _ => "Off",
+    }
+}
+
+/// Menu cycle order for Jake brake policy: Auto (Per Car) -> Off -> Always On -> Auto (Per Car).
+pub fn next_jake_policy(policy: u8) -> u8 {
+    match policy {
+        JAKE_POLICY_AUTO => JAKE_POLICY_OFF,
+        JAKE_POLICY_OFF => JAKE_POLICY_ALWAYS,
+        _ => JAKE_POLICY_AUTO,
+    }
+}
+
+/// Parses `[mod] mt_jake_policy` (`"auto" | "off" | "always"`).
+pub fn parse_jake_policy(s: &str) -> Option<u8> {
+    let s = s.trim().trim_matches('"').to_ascii_lowercase().replace(['-', '_', ' '], "");
+    Some(match s.as_str() {
+        "auto" | "default" | "percar" | "2" => JAKE_POLICY_AUTO,
+        "off" | "false" | "none" | "0" => JAKE_POLICY_OFF,
+        "always" | "alwayson" | "on" | "all" | "true" | "1" => JAKE_POLICY_ALWAYS,
+        _ => return None,
+    })
+}
+
+/// Whether the Jake brake is enabled on the active vehicle under the given policy, factory default
+/// fit, and per-car purchased flag.
+pub fn resolve_effective_jake(policy: u8, default_fit: bool, installed: Option<bool>) -> bool {
+    match policy {
+        JAKE_POLICY_AUTO => installed.unwrap_or(default_fit),
+        JAKE_POLICY_ALWAYS => true,
+        _ => false,
+    }
+}
+
+/// Cost (in dollars) to install a Jake brake on a vehicle that currently has `currently_fitted`.
+/// Returns `None` if already fitted (stock or purchased).
+pub fn jake_upgrade_cost(currently_fitted: bool) -> Option<u32> {
+    if currently_fitted {
+        None
+    } else {
+        Some(PRICE_JAKE_BRAKE)
     }
 }
 
@@ -940,6 +1008,53 @@ mod tests {
         assert_eq!(format_dollars(2500), "$2,500");
         assert_eq!(format_dollars(5000), "$5,000");
         assert_eq!(format_dollars(0), "$0");
+    }
+
+    #[test]
+    fn default_jake_fit_matches_splitter_trucks_and_phantom() {
+        // Phantom and all five heavy splitter trucks get a Jake brake by default.
+        assert!(default_jake_fit(MODEL_PHANTOM));
+        for &m in SPLITTER_TRUCK_MODELS {
+            assert!(default_jake_fit(m), "splitter truck {m:#x} should default to jake brake");
+            assert_eq!(default_fit(m, 0xC37A_7332) & RS_SPLIT, RS_SPLIT);
+        }
+        // Off-roaders / pickups / regular road cars do NOT get a Jake brake by default.
+        assert!(!default_jake_fit(0x5414_B212_485D_F7C9)); // Sandking XL
+        assert!(!default_jake_fit(0x4892_BE1F_9E76_DE37)); // Banshee
+        assert!(!default_jake_fit(0xF061_C096_18DF_81F2)); // Comet S2
+        for &m in OFFROAD_4X4_MODELS {
+            assert!(!default_jake_fit(m), "off-roader {m:#x} should not default to jake brake");
+        }
+    }
+
+    #[test]
+    fn jake_policy_and_shop_pricing() {
+        // Policy cycling and parsing.
+        assert_eq!(next_jake_policy(JAKE_POLICY_AUTO), JAKE_POLICY_OFF);
+        assert_eq!(next_jake_policy(JAKE_POLICY_OFF), JAKE_POLICY_ALWAYS);
+        assert_eq!(next_jake_policy(JAKE_POLICY_ALWAYS), JAKE_POLICY_AUTO);
+        assert_eq!(parse_jake_policy("auto"), Some(JAKE_POLICY_AUTO));
+        assert_eq!(parse_jake_policy("per_car"), Some(JAKE_POLICY_AUTO));
+        assert_eq!(parse_jake_policy("off"), Some(JAKE_POLICY_OFF));
+        assert_eq!(parse_jake_policy("always"), Some(JAKE_POLICY_ALWAYS));
+        assert_eq!(parse_jake_policy("always_on"), Some(JAKE_POLICY_ALWAYS));
+        assert_eq!(parse_jake_policy("bogus"), None);
+
+        // Policy resolution: Auto respects factory default & per-car purchase.
+        assert!(resolve_effective_jake(JAKE_POLICY_AUTO, true, None));
+        assert!(!resolve_effective_jake(JAKE_POLICY_AUTO, false, None));
+        assert!(resolve_effective_jake(JAKE_POLICY_AUTO, false, Some(true)));
+        assert!(!resolve_effective_jake(JAKE_POLICY_OFF, true, Some(true)));
+        assert!(resolve_effective_jake(JAKE_POLICY_ALWAYS, false, None));
+
+        // Shop cost & persistence key format.
+        assert_eq!(jake_upgrade_cost(false), Some(PRICE_JAKE_BRAKE));
+        assert_eq!(jake_upgrade_cost(true), None);
+        assert_eq!(format_dollars(PRICE_JAKE_BRAKE), "$2,000");
+        assert_eq!(
+            format!("{}{}", JAKE_CAR_STORE_PREFIX, car_store_key(0x4892_BE1F_9E76_DE37, Some("CR511X"))),
+            "mt.jake_car.4892be1f9e76de37:CR511X"
+        );
     }
 
     #[test]

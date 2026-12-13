@@ -703,12 +703,15 @@ enum Item {
     BuyRange,
     BuySplitter,
     BuyBoth,
+    BuyJakeBrake,
     RemoveUpgrade,
+    RemoveJakeBrake,
     RangeNoClutch,
     RangePad,
     SplitPad,
     CyclePad,
     JakeBrake,
+    JakeStrength,
     JakeSound,
 }
 
@@ -734,12 +737,20 @@ fn page_items(page: u32) -> &'static [Item] {
             Item::ShiftThrottleCut,
             Item::EngineBraking,
             Item::JakeBrake,
+            Item::JakeStrength,
             Item::KbPreset,
             Item::RangeSplit,
             Item::GearboxShop,
             Item::RangeNoClutch,
         ],
-        PAGE_SHOP => &[Item::BuyRange, Item::BuySplitter, Item::BuyBoth, Item::RemoveUpgrade],
+        PAGE_SHOP => &[
+            Item::BuyRange,
+            Item::BuySplitter,
+            Item::BuyBoth,
+            Item::BuyJakeBrake,
+            Item::RemoveUpgrade,
+            Item::RemoveJakeBrake,
+        ],
         PAGE_CLUTCH => &[
             Item::ClutchMode,
             Item::AutoClutchArmed,
@@ -3621,8 +3632,24 @@ impl JakeBrakeMode {
             _ => Self::Off,
         }
     }
+    fn from_strength_i64(v: i64) -> Self {
+        match v {
+            1 => Self::Light,
+            3 => Self::Strong,
+            _ => Self::Medium,
+        }
+    }
+    #[cfg(test)]
     fn next(self) -> Self {
         Self::from_i64((self as i64 + 1) % 4)
+    }
+    /// Cycles the active Jake brake strength (`Light -> Medium -> Strong -> Light`).
+    fn next_strength(self) -> Self {
+        match self {
+            Self::Light => Self::Medium,
+            Self::Medium => Self::Strong,
+            _ => Self::Light,
+        }
     }
     fn parse(s: &str) -> Option<Self> {
         Some(match s.trim().trim_matches('"').to_ascii_lowercase().as_str() {
@@ -4280,16 +4307,22 @@ struct State {
     last_pop_ms: u64,
     shift_throttle_cut: bool,
     engine_braking: EngineBrakingMode,
-    /// v0.4.19: Jake brake strength (off by default) and its exhaust-pop sound.
+    /// v0.4.21: Jake brake per-car policy (`range::JAKE_POLICY_*`, Auto (Per Car) by default),
+    /// configured strength (`Light`/`Medium`/`Strong`, Medium by default), and the resolved active
+    /// mode (`jake_brake`) mirrored in `HOOK_JAKE_MODE`, plus per-car purchased Jake brakes.
+    jake_policy: u8,
+    jake_strength: JakeBrakeMode,
     jake_brake: JakeBrakeMode,
+    jake_cars: BTreeMap<String, bool>,
     jake_sound: bool,
     /// v0.4.19: the last Jake brake pop (ms) and whether the brake was on at the last tick.
     jake_last_pop_ms: u64,
     jake_was_active: bool,
     /// Exhaust pops the game played for the current Jake brake (for the log).
     jake_pops: u32,
-    /// v0.4.19: the last `mt_jake_brake` read from the config files.
+    /// v0.4.19/v0.4.21: the last `mt_jake_brake` / `mt_jake_policy` read from the config files.
     jake_file_cfg: Option<JakeBrakeMode>,
+    jake_policy_file_cfg: Option<u8>,
     clutch_creep: ClutchCreepMode,
     launch_bite: LaunchBiteMode,
     stall_engine: bool,
@@ -4327,6 +4360,7 @@ struct State {
     active_plate: Option<String>,
     active_car_key: String,
     active_default_fit: u8,
+    active_default_jake: bool,
     active_veh: Option<(usize, u32)>,
     active_trans: usize,
     gear: i8, // -1 = R, 0 = N, 1..=top_gear
@@ -4412,12 +4446,16 @@ impl State {
             last_pop_ms: 0,
             shift_throttle_cut: true,
             engine_braking: EngineBrakingMode::Normal,
+            jake_policy: range::JAKE_POLICY_AUTO,
+            jake_strength: JakeBrakeMode::Medium,
             jake_brake: JakeBrakeMode::Off,
+            jake_cars: BTreeMap::new(),
             jake_sound: true,
             jake_last_pop_ms: 0,
             jake_was_active: false,
             jake_pops: 0,
             jake_file_cfg: None,
+            jake_policy_file_cfg: None,
             clutch_creep: ClutchCreepMode::Normal,
             launch_bite: LaunchBiteMode::Aggressive,
             stall_engine: true,
@@ -4444,6 +4482,7 @@ impl State {
             active_plate: None,
             active_car_key: String::new(),
             active_default_fit: 0,
+            active_default_jake: false,
             active_veh: None,
             active_trans: 0,
             gear: 1,
@@ -4538,8 +4577,30 @@ impl State {
                 }
             }
         };
-        self.jake_brake = JakeBrakeMode::from_i64(s.get_i64("mt.jake_brake").unwrap_or(0));
-        HOOK_JAKE_MODE.store(self.jake_brake as u8, Ordering::Relaxed);
+        // v0.4.21: Jake brake defaults to Auto (Per Car) at Medium strength so heavy splitter
+        // trucks and the Phantom have it out of the box while regular cars stay stock until bought.
+        self.jake_policy = match s.get_i64("mt.jake_policy") {
+            Some(v) if (0..=2).contains(&v) => v as u8,
+            _ => range::JAKE_POLICY_AUTO,
+        };
+        self.jake_strength = match s.get_i64("mt.jake_strength") {
+            Some(v) if (1..=3).contains(&v) => JakeBrakeMode::from_strength_i64(v),
+            _ => match s.get_i64("mt.jake_brake") {
+                Some(v) if (1..=3).contains(&v) => JakeBrakeMode::from_strength_i64(v),
+                _ => JakeBrakeMode::Medium,
+            },
+        };
+        self.jake_cars.clear();
+        for key in s.keys() {
+            if let Some(car_key) = key.strip_prefix(range::JAKE_CAR_STORE_PREFIX) {
+                if let Some(v) = s.get_i64(&key) {
+                    if v != 0 && !car_key.is_empty() {
+                        self.jake_cars.insert(String::from(car_key), true);
+                    }
+                }
+            }
+        }
+        self.refresh_active_jake_mode();
         self.jake_sound = s.get_bool("mt.jake_sound").unwrap_or(true);
         self.clutch_creep = ClutchCreepMode::from_stored(
             s.get_i64("mt.clutch_creep_mode"),
@@ -4615,6 +4676,35 @@ impl State {
         self.publish_range_settings();
     }
 
+    /// Purchased Jake brake for the currently active car, if any.
+    fn active_installed_jake(&self) -> Option<bool> {
+        if self.active_car_key.is_empty() {
+            return None;
+        }
+        self.jake_cars.get(&self.active_car_key).copied()
+    }
+
+    /// Whether the active car's own hardware includes a Jake brake (purchased or factory default).
+    fn active_fitted_jake(&self) -> bool {
+        self.active_installed_jake().unwrap_or(self.active_default_jake)
+    }
+
+    /// Recomputes `self.jake_brake` from `jake_policy`, `jake_strength`, and the active car's
+    /// default/purchased Jake brake fit, and mirrors it to `HOOK_JAKE_MODE`.
+    fn refresh_active_jake_mode(&mut self) {
+        let on = range::resolve_effective_jake(
+            self.jake_policy,
+            self.active_default_jake,
+            self.active_installed_jake(),
+        );
+        self.jake_brake = if on {
+            self.jake_strength
+        } else {
+            JakeBrakeMode::Off
+        };
+        HOOK_JAKE_MODE.store(self.jake_brake as u8, Ordering::Relaxed);
+    }
+
     /// Friendly display label for the currently active vehicle (name + plate when known).
     fn active_car_label(&self) -> String {
         let name = self
@@ -4654,18 +4744,42 @@ impl State {
         self.range_cfg_checked_ms = now;
         let merged = read_merged_config();
         let f = range::read_file_cfg(&merged);
-        // v0.4.19: `[mod] mt_jake_brake = "off" | "light" | "medium" | "strong"`, same rule.
+        // v0.4.21: `[mod] mt_jake_policy = "auto" | "off" | "always"` and
+        // `[mod] mt_jake_brake = "off" | "light" | "medium" | "strong"`.
+        let mut jake_changed = false;
+        let jake_pol = merged.get("mod.mt_jake_policy").and_then(range::parse_jake_policy);
+        if let Some(v) = jake_pol
+            .filter(|&v| self.jake_policy_file_cfg.is_none() || self.jake_policy_file_cfg != Some(v))
+        {
+            if self.jake_policy != v {
+                self.jake_policy = v;
+                jake_changed = true;
+                viper::log!("manual-transmission: jake policy from config: {}", range::jake_policy_label(v));
+            }
+        }
+        if jake_pol.is_some() {
+            self.jake_policy_file_cfg = jake_pol;
+        }
         let jake = merged.get("mod.mt_jake_brake").and_then(JakeBrakeMode::parse);
         if let Some(v) = jake.filter(|&v| self.jake_file_cfg.is_none() || self.jake_file_cfg != Some(v)) {
-            if self.jake_brake != v {
-                self.jake_brake = v;
-                HOOK_JAKE_MODE.store(v as u8, Ordering::Relaxed);
-                viper::log!("manual-transmission: jake brake from config: {}", v.label());
-                self.save(g);
+            if v == JakeBrakeMode::Off {
+                if self.jake_policy != range::JAKE_POLICY_OFF {
+                    self.jake_policy = range::JAKE_POLICY_OFF;
+                    jake_changed = true;
+                    viper::log!("manual-transmission: jake brake from config: Off");
+                }
+            } else if self.jake_strength != v {
+                self.jake_strength = v;
+                jake_changed = true;
+                viper::log!("manual-transmission: jake brake strength from config: {}", v.label());
             }
         }
         if jake.is_some() {
             self.jake_file_cfg = jake;
+        }
+        if jake_changed {
+            self.refresh_active_jake_mode();
+            self.save(g);
         }
         let last = self.range_file_cfg.unwrap_or_default();
         let first = self.range_file_cfg.is_none();
@@ -4719,6 +4833,8 @@ impl State {
         let _ = s.set("mt.smoke_intensity", self.smoke_intensity as i64);
         let _ = s.set("mt.shift_throttle_cut", self.shift_throttle_cut);
         let _ = s.set("mt.engine_braking_mode", self.engine_braking as i64);
+        let _ = s.set("mt.jake_policy", self.jake_policy as i64);
+        let _ = s.set("mt.jake_strength", self.jake_strength as i64);
         let _ = s.set("mt.jake_brake", self.jake_brake as i64);
         let _ = s.set("mt.jake_sound", self.jake_sound);
         let _ = s.set("mt.clutch_creep_mode", self.clutch_creep as i64);
@@ -4758,6 +4874,7 @@ impl State {
             self.active_plate = read_vehicle_plate(veh.address());
             self.active_car_key = range::car_store_key(model, self.active_plate.as_deref());
             self.active_default_fit = range::default_fit(model, read_model_veh_type_label(model));
+            self.active_default_jake = range::default_jake_fit(model);
         }
         let current = self.active_fitted_box();
         let Some(cost) = range::upgrade_cost(current, target) else {
@@ -4831,6 +4948,97 @@ impl State {
         let stock = range::fit_short_label(self.active_default_fit);
         viper::log!("manual-transmission: removed purchased gearbox upgrade on {car} (back to {stock})");
         let _ = g.notify(&format!("Manual Transmission: Restored {car} to stock ({stock})."));
+    }
+
+    /// v0.4.21: buys and installs a persistent Jake brake on the active vehicle, deducting
+    /// wallet cash and saving under `mt.jake_car.<model>:<plate>`.
+    fn buy_jake_brake(&mut self, g: &Game<'_>) {
+        let Ok(me) = g.player() else {
+            let _ = g.notify("Manual Transmission: Player not ready.");
+            return;
+        };
+        let Ok(Some(veh)) = me.vehicle() else {
+            let _ = g.notify("Manual Transmission: Get in a vehicle to buy a Jake brake.");
+            return;
+        };
+        if self.active_veh.is_none() || self.active_model == 0 {
+            let model = veh.model().map(|m| m.hash()).unwrap_or(0);
+            if model == 0 {
+                let _ = g.notify("Manual Transmission: Get in a ground vehicle first.");
+                return;
+            }
+            self.active_model = model;
+            self.active_plate = read_vehicle_plate(veh.address());
+            self.active_car_key = range::car_store_key(model, self.active_plate.as_deref());
+            self.active_default_fit = range::default_fit(model, read_model_veh_type_label(model));
+            self.active_default_jake = range::default_jake_fit(model);
+        }
+        let Some(cost) = range::jake_upgrade_cost(self.active_fitted_jake()) else {
+            let _ = g.notify(&format!(
+                "Manual Transmission: Jake Brake already fitted on {}.",
+                self.active_car_label()
+            ));
+            return;
+        };
+        let cash = match me.cash() {
+            Ok(c) => c,
+            Err(_) => {
+                let _ = g.notify("Manual Transmission: Can't access your wallet cash right now.");
+                return;
+            }
+        };
+        if cash < cost {
+            viper::log!(
+                "manual-transmission: buy Jake Brake refused: need ${cost}, have ${cash}"
+            );
+            let _ = g.notify(&format!(
+                "Manual Transmission: Need {} cash for Jake Brake (you have {}).",
+                range::format_dollars(cost),
+                range::format_dollars(cash)
+            ));
+            return;
+        }
+        if let Err(e) = me.remove_item(viper::Item::CURRENCY_CASH, cost) {
+            viper::log!("manual-transmission: Jake Brake cash debit of ${cost} failed: {e}");
+            let _ = g.notify("Manual Transmission: Couldn't complete purchase from wallet cash.");
+            return;
+        }
+        let store_key = format!("{}{}", range::JAKE_CAR_STORE_PREFIX, self.active_car_key);
+        self.jake_cars.insert(self.active_car_key.clone(), true);
+        let s = g.store();
+        let _ = s.set(&store_key, 1i64);
+        if self.jake_policy == range::JAKE_POLICY_OFF {
+            self.jake_policy = range::JAKE_POLICY_AUTO;
+        }
+        self.refresh_active_jake_mode();
+        self.save(g);
+        let _ = s.save();
+        let car = self.active_car_label();
+        let price = range::format_dollars(cost);
+        viper::log!(
+            "manual-transmission: bought Jake Brake for {car} (key={}, cost={price}, cash_before=${cash}, active={})",
+            self.active_car_key,
+            self.jake_brake.label()
+        );
+        let _ = g.notify(&format!("Manual Transmission: Installed Jake Brake on {car} ({price})."));
+    }
+
+    /// v0.4.21: removes a purchased Jake brake from the active vehicle, restoring its stock fit.
+    fn remove_jake_brake(&mut self, g: &Game<'_>) {
+        if self.active_car_key.is_empty() || self.jake_cars.remove(&self.active_car_key).is_none() {
+            let _ = g.notify("Manual Transmission: No purchased Jake Brake on this vehicle.");
+            return;
+        }
+        let store_key = format!("{}{}", range::JAKE_CAR_STORE_PREFIX, self.active_car_key);
+        let s = g.store();
+        let _ = s.remove(&store_key);
+        self.refresh_active_jake_mode();
+        self.save(g);
+        let _ = s.save();
+        let car = self.active_car_label();
+        let stock = if self.active_default_jake { "Stock Jake" } else { "None" };
+        viper::log!("manual-transmission: removed purchased Jake Brake on {car} (back to {stock})");
+        let _ = g.notify(&format!("Manual Transmission: Removed Jake Brake on {car} ({stock})."));
     }
 
     fn ensure_model_cache(&mut self, g: &Game<'_>) {
@@ -5177,7 +5385,9 @@ impl State {
         self.active_plate = None;
         self.active_car_key.clear();
         self.active_default_fit = 0;
+        self.active_default_jake = false;
         self.refresh_active_range_mode();
+        self.refresh_active_jake_mode();
         self.stalled = false;
         self.stall_accum_ms = 0;
         self.shift_cut_until = 0;
@@ -7013,16 +7223,22 @@ fn simulation_tick(g: &Game<'_>, state: &Rc<RefCell<State>>) -> Result<Flow> {
         st.active_car_key = range::car_store_key(model, st.active_plate.as_deref());
         let veh_type = read_model_veh_type_label(model);
         st.active_default_fit = range::default_fit(model, veh_type);
+        st.active_default_jake = range::default_jake_fit(model);
         range::reset_box();
         st.refresh_active_range_mode();
+        st.refresh_active_jake_mode();
         viper::log!(
-            "manual-transmission: vehicle {} ({model:#018x}) type={veh_type:#010x} plate={} default={} installed={} policy={} -> {}",
+            "manual-transmission: vehicle {} ({model:#018x}) type={veh_type:#010x} plate={} default={} installed={} policy={} -> {} | jake_default={} jake_installed={} jake_policy={} -> {}",
             st.active_car_label(),
             st.active_plate.as_deref().unwrap_or("<none>"),
             range::fit_short_label(st.active_default_fit),
             st.active_installed_fit().map_or("none", range::fit_short_label),
             range::policy_label(st.range_policy),
-            range::mode_label(st.range_mode)
+            range::mode_label(st.range_mode),
+            st.active_default_jake,
+            st.active_installed_jake().unwrap_or(false),
+            range::jake_policy_label(st.jake_policy),
+            st.jake_brake.label()
         );
         let mut remembered = st.remembered.remove(&veh_key);
         if let Some((k, r)) = st.pending_exit {
@@ -7092,11 +7308,14 @@ fn simulation_tick(g: &Game<'_>, state: &Rc<RefCell<State>>) -> Result<Flow> {
                 st.active_plate = Some(plate);
                 st.active_car_key = range::car_store_key(st.active_model, st.active_plate.as_deref());
                 st.refresh_active_range_mode();
+                st.refresh_active_jake_mode();
                 viper::log!(
-                    "manual-transmission: vehicle plate resolved for {} (installed={} -> {})",
+                    "manual-transmission: vehicle plate resolved for {} (installed={} -> {}, jake_installed={} -> {})",
                     st.active_car_label(),
                     st.active_installed_fit().map_or("none", range::fit_short_label),
-                    range::mode_label(st.range_mode)
+                    range::mode_label(st.range_mode),
+                    st.active_installed_jake().unwrap_or(false),
+                    st.jake_brake.label()
                 );
             }
         }
@@ -8160,22 +8379,24 @@ impl MtMenu {
                 };
                 Row::action("Range / Splitter")
                     .detail(detail)
-                    .description("Auto (Per Car): off-roaders & pickups come with Range, heavy trucks (Packer, Hauler, Biff, Rubble, Guardian TX2) come with Splitter, Phantom comes with Both, and any car keeps upgrades you buy in Buy Gearbox Upgrade. Cycle to force Off / Range / Splitter / Both globally. Keys: range (L), splitter (K), range_mode (Y)")
+                    .description("Auto (Per Car): off-roaders get Range, heavy trucks get Splitter, Phantom gets Both, and cars keep shop upgrades. Cycle to override globally. Keys: L / K / Y")
             }
             Item::GearboxShop => {
                 let detail = if st.active_veh.is_some() {
                     let fit = range::fit_short_label(st.active_fitted_box());
-                    if st.active_installed_fit().is_some() {
-                        format!("{fit} (Installed)")
+                    let jake = if st.active_fitted_jake() { "+Jake" } else { "" };
+                    let custom = st.active_installed_fit().is_some() || st.active_installed_jake().is_some();
+                    if custom {
+                        format!("{fit}{jake} (Installed)")
                     } else {
-                        format!("{fit} (Stock)")
+                        format!("{fit}{jake} (Stock)")
                     }
                 } else {
                     String::from("Not in car")
                 };
-                Row::submenu("Buy Gearbox Upgrade (This Car)")
+                Row::submenu("Buy Gearbox / Jake Upgrade (This Car)")
                     .detail(detail)
-                    .description("Buy and install Range, Splitter, or Range + Splitter on your current vehicle using wallet cash. Saved per vehicle (model + license plate) across reloads and re-streaming")
+                    .description("Buy and install Range, Splitter, Range + Splitter, or Jake Brake on your current vehicle using wallet cash. Saved per vehicle (model + license plate)")
             }
             Item::BuyRange => {
                 let (detail, desc) = shop_row_text(&st, range::RS_RANGE);
@@ -8189,6 +8410,10 @@ impl MtMenu {
                 let (detail, desc) = shop_row_text(&st, range::RS_BOTH);
                 Row::action("Install Range + Splitter").detail(detail).description(desc)
             }
+            Item::BuyJakeBrake => {
+                let (detail, desc) = jake_shop_row_text(&st);
+                Row::action("Install Jake Brake").detail(detail).description(desc)
+            }
             Item::RemoveUpgrade => {
                 let has_bought = st.active_veh.is_some() && st.active_installed_fit().is_some();
                 let detail = if has_bought {
@@ -8199,6 +8424,17 @@ impl MtMenu {
                 Row::action("Restore Stock Gearbox")
                     .detail(detail)
                     .description("Remove a purchased Range / Splitter upgrade from this vehicle and return to its factory fit (free)")
+            }
+            Item::RemoveJakeBrake => {
+                let has_bought = st.active_veh.is_some() && st.active_installed_jake().is_some();
+                let detail = if has_bought {
+                    String::from(if st.active_default_jake { "Back to Stock" } else { "Remove" })
+                } else {
+                    String::from("Stock")
+                };
+                Row::action("Remove Jake Brake")
+                    .detail(detail)
+                    .description("Remove a purchased Jake Brake from this vehicle and return to its factory fit (free)")
             }
             Item::RangeNoClutch => Row::toggle("Range Shift Without Clutch", st.range_no_clutch)
                 .description("Off: with Manual Clutch the range only changes with the clutch in or in Neutral (otherwise GRIND). On: it changes any time. Auto Clutch always dips the clutch for it. The splitter never needs the clutch"),
@@ -8211,9 +8447,27 @@ impl MtMenu {
             Item::CyclePad => Row::action("Range Mode Button")
                 .detail(st.cycle_pad.label())
                 .description("Controller button that cycles Range / Splitter (Auto, Off, Range, Splitter, Range + Splitter), like the range_mode key (Y). Off by default; it can't share the Range or Splitter button, and D-Pad Down is skipped while the shift preset is D-Pad Up / Down"),
-            Item::JakeBrake => Row::action("Jake Brake")
-                .detail(st.jake_brake.label())
-                .description("Truck-style compression (Jake) brake: strong engine braking when you lift off the throttle in gear with the clutch out. Engages above 30% revs and holds down to 24% revs (no on/off flicker), fading out at walking pace. Stacks with Engine Braking; strongest in low gears and at high revs. Off / Light / Medium / Strong"),
+            Item::JakeBrake => {
+                let detail = if st.jake_policy == range::JAKE_POLICY_AUTO {
+                    if st.active_veh.is_some() {
+                        if st.active_fitted_jake() {
+                            format!("Auto ({})", st.jake_strength.label())
+                        } else {
+                            String::from("Auto (None)")
+                        }
+                    } else {
+                        String::from("Auto (Per Car)")
+                    }
+                } else {
+                    String::from(range::jake_policy_label(st.jake_policy))
+                };
+                Row::action("Jake Brake")
+                    .detail(detail)
+                    .description("Auto (Per Car): heavy splitter trucks & Phantom have it by default, and any car keeps a purchased Jake Brake. Cycle to force Off or Always On globally")
+            }
+            Item::JakeStrength => Row::action("Jake Brake Strength")
+                .detail(st.jake_strength.label())
+                .description("Compression braking force when Jake Brake is active (off-throttle in gear >= 30% revs, holds to 24%). Stacks with Engine Braking: Light / Medium / Strong"),
             Item::JakeSound => Row::toggle("Jake Brake Sound", st.jake_sound)
                 .description("While the Jake brake is working, fires louder, layered exhaust backfire pulses (+12 dB, 2 layers every ~0.4 s)"),
             Item::ProbeControls => Row::toggle("Log Controls", PROBE_CONTROLS.load(Ordering::Relaxed))
@@ -8287,6 +8541,39 @@ fn shop_row_text(st: &State, target: u8) -> (String, String) {
                 price.clone(),
                 format!(
                     "Buy {part} for {car} ({price} from wallet cash). Remembered per vehicle (model + plate) across reloads and re-streaming."
+                ),
+            )
+        }
+    }
+}
+
+/// Formats the right-hand detail & footer description for `Item::BuyJakeBrake` on `PAGE_SHOP`.
+fn jake_shop_row_text(st: &State) -> (String, String) {
+    if st.active_veh.is_none() || st.active_model == 0 {
+        return (
+            String::from("Get in car"),
+            String::from("Get into a ground vehicle to buy and install a persistent Jake Brake on it."),
+        );
+    }
+    let car = st.active_car_label();
+    match range::jake_upgrade_cost(st.active_fitted_jake()) {
+        None => {
+            let tag = if st.active_installed_jake().is_some() {
+                "Installed"
+            } else {
+                "Stock"
+            };
+            (
+                String::from(tag),
+                format!("{car} already has a Jake Brake fitted ({tag})."),
+            )
+        }
+        Some(cost) => {
+            let price = range::format_dollars(cost);
+            (
+                price.clone(),
+                format!(
+                    "Buy a Jake Brake for {car} ({price} from wallet cash). Remembered per vehicle (model + plate) across reloads and re-streaming."
                 ),
             )
         }
@@ -8482,8 +8769,14 @@ impl MenuHandler for MtMenu {
                     Some(Item::BuyBoth) => {
                         st.buy_gearbox_upgrade(g, range::RS_BOTH);
                     }
+                    Some(Item::BuyJakeBrake) => {
+                        st.buy_jake_brake(g);
+                    }
                     Some(Item::RemoveUpgrade) => {
                         st.remove_gearbox_upgrade(g);
+                    }
+                    Some(Item::RemoveJakeBrake) => {
+                        st.remove_jake_brake(g);
                     }
                     Some(Item::RangePad) => {
                         st.range_pad = st
@@ -8505,8 +8798,12 @@ impl MenuHandler for MtMenu {
                         st.publish_range_settings();
                     }
                     Some(Item::JakeBrake) => {
-                        st.jake_brake = st.jake_brake.next();
-                        HOOK_JAKE_MODE.store(st.jake_brake as u8, Ordering::Relaxed);
+                        st.jake_policy = range::next_jake_policy(st.jake_policy);
+                        st.refresh_active_jake_mode();
+                    }
+                    Some(Item::JakeStrength) => {
+                        st.jake_strength = st.jake_strength.next_strength();
+                        st.refresh_active_jake_mode();
                     }
                     Some(Item::JakeSound) => {
                         st.jake_sound = !st.jake_sound;
@@ -8807,6 +9104,59 @@ mod tests {
     }
 
     #[test]
+    fn jake_brake_auto_per_car_and_purchase_state() {
+        let mut st = State::new();
+        assert_eq!(st.jake_policy, range::JAKE_POLICY_AUTO);
+        assert_eq!(st.jake_strength, JakeBrakeMode::Medium);
+
+        // Packer & Phantom have Jake Brake active by default under Auto (Per Car).
+        for &truck in &[range::MODEL_PHANTOM, range::SPLITTER_TRUCK_MODELS[0]] {
+            st.active_model = truck;
+            st.active_plate = Some(String::from("TRK001"));
+            st.active_car_key = range::car_store_key(truck, Some("TRK001"));
+            st.active_default_jake = range::default_jake_fit(truck);
+            st.refresh_active_jake_mode();
+            assert!(st.active_fitted_jake());
+            assert_eq!(st.jake_brake, JakeBrakeMode::Medium);
+            assert_eq!(range::jake_upgrade_cost(st.active_fitted_jake()), None);
+        }
+
+        // Banshee does NOT have Jake Brake by default; buying it enables it for that plate only.
+        let banshee = 0x4892_BE1F_9E76_DE37u64;
+        st.active_model = banshee;
+        st.active_plate = Some(String::from("PLATE1"));
+        st.active_car_key = range::car_store_key(banshee, Some("PLATE1"));
+        st.active_default_jake = range::default_jake_fit(banshee);
+        st.refresh_active_jake_mode();
+        assert!(!st.active_fitted_jake());
+        assert_eq!(st.jake_brake, JakeBrakeMode::Off);
+        assert_eq!(range::jake_upgrade_cost(st.active_fitted_jake()), Some(range::PRICE_JAKE_BRAKE));
+
+        // Simulate purchase persisted for PLATE1.
+        st.jake_cars.insert(st.active_car_key.clone(), true);
+        st.jake_strength = st.jake_strength.next_strength(); // Medium -> Strong
+        st.refresh_active_jake_mode();
+        assert!(st.active_fitted_jake());
+        assert_eq!(st.jake_brake, JakeBrakeMode::Strong);
+
+        // Second Banshee (PLATE2) stays without Jake Brake.
+        st.active_plate = Some(String::from("PLATE2"));
+        st.active_car_key = range::car_store_key(banshee, Some("PLATE2"));
+        st.refresh_active_jake_mode();
+        assert!(!st.active_fitted_jake());
+        assert_eq!(st.jake_brake, JakeBrakeMode::Off);
+
+        // Switching back to PLATE1 restores purchased Strong Jake Brake; removing restores Off.
+        st.active_plate = Some(String::from("PLATE1"));
+        st.active_car_key = range::car_store_key(banshee, Some("PLATE1"));
+        st.refresh_active_jake_mode();
+        assert_eq!(st.jake_brake, JakeBrakeMode::Strong);
+        st.jake_cars.remove(&st.active_car_key);
+        st.refresh_active_jake_mode();
+        assert_eq!(st.jake_brake, JakeBrakeMode::Off);
+    }
+
+    #[test]
     fn menu_groups_show_every_setting_once() {
         let all = [
             Item::Enabled, Item::ClutchMode, Item::AutoClutchArmed, Item::ShowHud, Item::SpeedUnits,
@@ -8814,9 +9164,10 @@ mod tests {
             Item::LaunchBite, Item::StallEngine, Item::KbPreset, Item::CtrlPreset, Item::CtrlClutch,
             Item::ResetNeutral, Item::TransMode, Item::StartGear, Item::FreeRevPops, Item::RollCoal,
             Item::SmokeIntensity, Item::ProbeControls, Item::Status, Item::RangeSplit,
-            Item::GearboxShop, Item::BuyRange, Item::BuySplitter, Item::BuyBoth, Item::RemoveUpgrade,
+            Item::GearboxShop, Item::BuyRange, Item::BuySplitter, Item::BuyBoth, Item::BuyJakeBrake,
+            Item::RemoveUpgrade, Item::RemoveJakeBrake,
             Item::RangeNoClutch, Item::RangePad, Item::SplitPad, Item::CyclePad, Item::JakeBrake,
-            Item::JakeSound,
+            Item::JakeStrength, Item::JakeSound,
         ];
         let pages = [PAGE_MAIN, PAGE_GEARBOX, PAGE_SHOP, PAGE_CLUTCH, PAGE_CONTROLLER, PAGE_SOUND, PAGE_HUD, PAGE_DEBUG];
         for item in all {

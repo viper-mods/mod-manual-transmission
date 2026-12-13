@@ -1,5 +1,32 @@
 # Changelog
 
+## v0.4.21
+
+- **New: automatic per-vehicle Jake Brake fit (`Auto (Per Car)`, now the default).** The Jake
+  Brake now follows the same per-vehicle assignment system as Range / Splitter:
+  - Every heavy truck fitted with a Splitter or Range + Splitter by default (**Packer, Hauler,
+    Biff, Rubble, Guardian TX2, and '81 Phantom Custom**) now comes with the Jake Brake enabled by
+    default at **Medium** strength.
+  - Regular road cars and off-roaders do not have a Jake Brake until you install one (or switch
+    **Gearbox & Shifting -> Jake Brake** to **Always On** to force it globally, or **Off** to
+    disable it globally).
+  - **Gearbox & Shifting -> Jake Brake Strength** (`Light / Medium / Strong`, default `Medium`)
+    lets you tune the braking force independently of the per-car policy. Config:
+    `[mod] mt_jake_policy = "auto" | "off" | "always"` and
+    `[mod] mt_jake_brake = "off" | "light" | "medium" | "strong"`.
+  - Verified in game: Packer (`FQ792M`) and '81 Phantom Custom (`BN729Q`) start with Jake Brake
+    active (`Medium`), while Sandking XL (`FP494P`), Banshee (`HB277F`), and Comet S2 (`HD578I`)
+    start with Jake Brake off.
+- **New: buy & install a Jake Brake per car (Gearbox & Shifting -> Buy Gearbox / Jake Upgrade).**
+  **Install Jake Brake (`$2,000`)** deducts wallet cash and saves the upgrade per car by model +
+  license plate (`mt.jake_car.<model>:<plate>` in `store.txt`), surviving save/load and vehicle
+  re-streaming, with a free **Remove Jake Brake** option to return a car to its stock fit.
+  Verified in game: Comet S2 (`HD578I`) did not Jake-brake on a 16.4 m/s runway coast before
+  purchase; after buying Jake Brake (`$2,000`, verified cash deduction `$5,000 -> $3,000` on
+  subsequent Range buy), the same car engaged Jake Brake (`16.4 -> 5.8 m/s` over 2,805 ms with
+  10 exhaust pops), Banshee (`HB277F`) stayed off, and re-entering `HD578I` restored its saved
+  Jake Brake.
+
 ## v0.4.20
 
 - **New: automatic per-vehicle Range / Splitter fit (`Auto (Per Car)`, now the default mode).**

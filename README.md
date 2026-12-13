@@ -1,6 +1,6 @@
 # Manual Transmission
 
-Full manual transmission for GTA VI: real gearbox shifting, clutch with stall simulation, an automatic P/R/N/D/2/1 mode and a gear & RPM HUD. The HUD movie is built from `movie/` (see `movie/build.sh`).
+Full manual transmission for GTA VI: real gearbox shifting, clutch with stall simulation, an automatic P/R/N/D/2/1 mode, per-vehicle Range / Splitter / Jake Brake auto-assignment and per-car shop upgrades (saved by model + license plate), and a gear & RPM HUD. The HUD movie is built from `movie/` (see `movie/build.sh`).
 
 A [VIper](https://github.com/viper-community/viper) mod for GTA VI. Install it from the mod store
 in the VIper launcher.
