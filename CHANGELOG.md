@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.4.22
+
+- **New: Direct Cross-Mod Wheel, H-Pattern Shifter & Analog Clutch API (`m.export`).**
+  Exposes clean inter-mod bus exports under `viper-manual-transmission` so steering wheel mods
+  (including **Universal Wheel & Pedals v0.1.3+**) can drive shifting, H-pattern gates, analog
+  clutch slip, mode toggling, and truck range/splitter directly — without requiring any controller
+  preset or causing double-shifting:
+  - `shift_up()` / `shift_down()` -> `(gear, ok)`: sequential paddle shifts respecting Manual
+    Clutch grind checks, Automatic P/R/N/D/2/1 selector, and frame-0 physics publishing.
+  - `set_gear(gear)` -> `(gear, ok)`: direct H-pattern shifter gate selection (`-1` = Reverse,
+    `0` = Neutral, `1..=8` = forward gears; skips paddle debounce so rapid `1 -> N -> 2` physical
+    gate transitions never drop into Neutral).
+  - `set_clutch(amount)` -> `(engaged, disengaged)`: analog clutch pedal (`0.0` = released to
+    `1.0` = floored) with progressive slip across the bite point (`10%–70%`), shift-ready
+    threshold (`55%`), full disengagement/free-revving (`70%+`), stall relief while feathering
+    (`35%+`), and an automatic `500 ms` safety timeout so unloading a wheel mod can never leave the
+    clutch stuck.
+  - `toggle_mode()`, `toggle_range()`, `toggle_splitter()`, and `get_state()`.
+  - 100% backwards-compatible with all existing keyboard and controller users.
+
 ## v0.4.21
 
 - **New: automatic per-vehicle Jake Brake fit (`Auto (Per Car)`, now the default).** The Jake

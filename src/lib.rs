@@ -474,6 +474,11 @@ static HOOK_LAST_THROTTLE_IN_BITS: AtomicU32 = AtomicU32::new(0);
 static HOOK_LAST_BRAKE_IN_BITS: AtomicU32 = AtomicU32::new(0);
 static HOOK_LAST_HANDBRAKE: AtomicBool = AtomicBool::new(false);
 static HOOK_ANY_CLUTCH_HELD: AtomicBool = AtomicBool::new(false);
+// v0.4.22: external analog clutch pedal fed by wheel mods via `set_clutch(amount: 0.0..=1.0)`.
+// Stale values expire automatically after `EXT_CLUTCH_TTL_MS` so unloading a wheel mod can never
+// leave the clutch stuck disengaged.
+static HOOK_EXT_CLUTCH_BITS: AtomicU32 = AtomicU32::new(0);
+static HOOK_EXT_CLUTCH_MS: AtomicU64 = AtomicU64::new(0);
 
 // 60 Hz live tachometer telemetry & exponential smoothing state shared between
 // `hooked_transmission_update` (60 Hz physics thread) and `update_hud` (home thread).
@@ -616,6 +621,11 @@ const DEFAULT_REDLINE_RPM: f32 = 7200.0;
 const SHIFT_CUT_MS: u64 = 65;
 const CLUTCH_LATCH_MS: u64 = 250;
 const SHIFT_DEBOUNCE_MS: u64 = 45;
+const EXT_CLUTCH_TTL_MS: u64 = 500;
+const EXT_CLUTCH_BITE_START: f32 = 0.10;
+const EXT_CLUTCH_STALL_RELIEF: f32 = 0.35;
+const EXT_CLUTCH_SHIFT_THRESHOLD: f32 = 0.55;
+const EXT_CLUTCH_DISENGAGE_THRESHOLD: f32 = 0.70;
 const CTRL_HOLD_PASSTHROUGH_MS: u64 = 300;
 const GRIND_FLASH_MS: u64 = 550;
 const STALL_HOLD_MS: u64 = 380;
@@ -1128,6 +1138,8 @@ fn reset_physics_ctrl_state() {
     HOOK_PENDING_SHIFT_DELTA.store(0, Ordering::Relaxed);
     HOOK_CTRL_CLUTCH_HELD.store(false, Ordering::Relaxed);
     HOOK_ANY_CLUTCH_HELD.store(false, Ordering::Relaxed);
+    HOOK_EXT_CLUTCH_BITS.store(0, Ordering::Relaxed);
+    HOOK_EXT_CLUTCH_MS.store(0, Ordering::Relaxed);
     HOOK_DRIVER_ARMED.store(false, Ordering::Relaxed);
     HOOK_ARMED_UNTIL_MS.store(0, Ordering::Relaxed);
     HOOK_AIM_INTENT.store(false, Ordering::Relaxed);
@@ -1554,17 +1566,21 @@ fn poll_controls_from_physics(now_ms: u64, mut mode: u8) -> PhysicsInputSnapshot
     let ctrl_clutch_down = clutch_allowed && !armed_block && raw_ctrl_clutch_down;
     HOOK_CTRL_CLUTCH_HELD.store(ctrl_clutch_down, Ordering::Release);
 
+    let ext_pedal = if auto_mode { 0.0 } else { ext_clutch_pedal_now(now_ms) };
+    let ext_clutch_disengaged = ext_pedal >= EXT_CLUTCH_DISENGAGE_THRESHOLD;
+    let ext_clutch_can_shift = ext_pedal >= EXT_CLUTCH_SHIFT_THRESHOLD;
     let clutch_held_now = !auto_mode
-        && clutch_allowed
-        && is_clutch_engaged_state_with_override(
-            clutch_mode,
-            armed_block,
-            now_ms,
-            clutch_latch_until,
-            shift_down,
-            bound_clutch_down,
-            ctrl_clutch_down,
-        );
+        && (ext_clutch_disengaged
+            || (clutch_allowed
+                && is_clutch_engaged_state_with_override(
+                    clutch_mode,
+                    armed_block,
+                    now_ms,
+                    clutch_latch_until,
+                    shift_down,
+                    bound_clutch_down,
+                    ctrl_clutch_down,
+                )));
     HOOK_ANY_CLUTCH_HELD.store(clutch_held_now, Ordering::Release);
 
     let mut prev_up = HOOK_CTRL_PREV_UP.load(Ordering::Relaxed);
@@ -1611,7 +1627,10 @@ fn poll_controls_from_physics(now_ms: u64, mut mode: u8) -> PhysicsInputSnapshot
         let cur_gear = HOOK_LOGICAL_GEAR.load(Ordering::Relaxed).clamp(-1, top_gear);
         let target = (cur_gear + delta).clamp(-1, top_gear);
         // Automatic mode: the selector is moved by `simulation_tick` (P lockout, range modes).
-        if !auto_mode && target != cur_gear && (!manual_clutch || clutch_held_now || target == 0) {
+        if !auto_mode
+            && target != cur_gear
+            && (!manual_clutch || clutch_held_now || ext_clutch_can_shift || target == 0)
+        {
             HOOK_LOGICAL_GEAR.store(target, Ordering::Relaxed);
             if target == 0 || clutch_held_now {
                 HOOK_FREE_REV_ACTIVE.store(true, Ordering::Release);
@@ -2148,7 +2167,18 @@ extern "C" fn hooked_transmission_update(
 
             // Transitioning from Neutral/Clutch -> In Gear: restore clutch engagement cleanly
             // so `CTransmission` never stays stuck at `clutch == 0.0`.
-            if prev_mode == HOOK_MODE_DISENGAGED {
+            let ext_pedal = if HOOK_AUTO_MODE.load(Ordering::Relaxed) {
+                0.0
+            } else {
+                ext_clutch_pedal_now(now_ms)
+            };
+            let ext_eng = analog_clutch_engagement(ext_pedal);
+            if ext_eng < 0.999 {
+                engine::wr::<f32>(trans + TRANS_CLUTCH_OFF, ext_eng);
+                engine::wr::<f32>(trans + TRANS_CLUTCH_TARGET_OFF, ext_eng);
+                engine::wr::<u8>(trans + TRANS_CLUTCH_SLIPPING_OFF, 1);
+                eff_throttle *= ext_eng;
+            } else if prev_mode == HOOK_MODE_DISENGAGED {
                 engine::wr::<f32>(trans + TRANS_CLUTCH_OFF, 1.0);
                 engine::wr::<f32>(trans + TRANS_CLUTCH_TARGET_OFF, 1.0);
                 engine::wr::<u8>(trans + TRANS_CLUTCH_SLIPPING_OFF, 0);
@@ -2293,6 +2323,18 @@ extern "C" fn hooked_transmission_update(
             let g_idx = HOOK_TARGET_GEAR.load(Ordering::Relaxed).clamp(0, max_idx);
             engine::wr::<i32>(trans + TRANS_CURRENT_GEAR_OFF, g_idx);
             engine::wr::<i32>(trans + TRANS_TARGET_GEAR_OFF, g_idx);
+            // v0.4.22: hold analog wheel clutch slip ratio through GTA VI's post-update clutch solver.
+            let ext_pedal = if HOOK_AUTO_MODE.load(Ordering::Relaxed) {
+                0.0
+            } else {
+                ext_clutch_pedal_now(now_ms)
+            };
+            let ext_eng = analog_clutch_engagement(ext_pedal);
+            if ext_eng < 0.999 {
+                engine::wr::<f32>(trans + TRANS_CLUTCH_OFF, ext_eng);
+                engine::wr::<f32>(trans + TRANS_CLUTCH_TARGET_OFF, ext_eng);
+                engine::wr::<u8>(trans + TRANS_CLUTCH_SLIPPING_OFF, 1);
+            }
             let ratios_ptr = engine::rd::<usize>(trans + TRANS_RATIOS_PTR_OFF);
             if plausible(ratios_ptr) {
                 let ratio = engine::rd::<f32>(ratios_ptr + (g_idx as usize) * 4);
@@ -5527,18 +5569,24 @@ fn rearm(g: &Game<'_>, state: &Rc<RefCell<State>>, why: &str) {
 }
 
 fn try_shift(g: &Game<'_>, state: &Rc<RefCell<State>>, delta: i8) {
+    let _ = try_shift_result(g, state, delta);
+}
+
+fn try_shift_result(g: &Game<'_>, state: &Rc<RefCell<State>>, delta: i8) -> (i8, bool) {
     let now = sys::now_ms();
     if bus::any_menu_blocking(now) {
-        return;
+        return (state.try_borrow().map(|st| st.gear).unwrap_or(0), false);
     }
-    let mut st = state.borrow_mut();
+    let Ok(mut st) = state.try_borrow_mut() else {
+        return (0, false);
+    };
     if !st.enabled || !can_shift_now(now, st.last_shift_ms) {
-        return;
+        return (st.gear, false);
     }
-    let Ok(me) = g.player() else { return };
-    let Ok(Some(veh)) = me.vehicle() else { return };
+    let Ok(me) = g.player() else { return (st.gear, false) };
+    let Ok(Some(veh)) = me.vehicle() else { return (st.gear, false) };
     let Some(info) = check_ground_vehicle(g, &me, &veh, &mut st) else {
-        return;
+        return (st.gear, false);
     };
     st.top_gear = info.top_gear;
     st.rev_idx = info.rev_idx;
@@ -5548,18 +5596,19 @@ fn try_shift(g: &Game<'_>, state: &Rc<RefCell<State>>, delta: i8) {
         // Automatic selector: `simulation_tick` publishes the new position on its next tick.
         let speed = f32::from_bits(HOOK_FWD_SPEED_BITS.load(Ordering::Relaxed));
         let speed = if speed.is_finite() { speed.abs() } else { 0.0 };
+        let prev_sel = st.auto_sel;
         st.auto_sel = st.auto_sel.step(delta, speed);
         st.gear = auto_sel_gear(st.auto_sel, &info);
         HOOK_LOGICAL_GEAR.store(st.gear as i32, Ordering::Relaxed);
         HOOK_AUTO_SEL.store(st.auto_sel as u8, Ordering::Relaxed);
         st.last_shift_ms = now;
         st.action_shifted_this_tick = true;
-        return;
+        return (st.gear, st.auto_sel != prev_sel);
     }
 
     let target = (st.gear + delta).clamp(-1, st.top_gear);
     if target == st.gear {
-        return;
+        return (st.gear, false);
     }
 
     // In Manual Clutch mode, shifting into any drive gear (R or 1..top) requires the clutch.
@@ -5571,14 +5620,14 @@ fn try_shift(g: &Game<'_>, state: &Rc<RefCell<State>>, delta: i8) {
     let armed_block = armed_clutch_block(st.auto_clutch_armed, st.ctrl_clutch, driver_armed);
     let eff_clutch_mode = effective_clutch_mode(st.clutch_mode, st.auto_clutch_armed, driver_armed);
     let pad_state = pad::read_game_pad(now);
-    let clutch_held = if armed_block || HOOK_CLUTCH_PRESS_IGNORED.load(Ordering::Acquire) {
-        false
-    } else {
-        st.is_clutch_held(g, now, pad_state.buttons)
-    };
-    if eff_clutch_mode == ClutchMode::Manual && target != 0 && !clutch_held {
+    let ext_pedal = ext_clutch_pedal_now(now);
+    let clutch_held = (ext_pedal >= EXT_CLUTCH_DISENGAGE_THRESHOLD)
+        || (!(armed_block || HOOK_CLUTCH_PRESS_IGNORED.load(Ordering::Acquire))
+            && st.is_clutch_held(g, now, pad_state.buttons));
+    let clutch_for_shift = clutch_held || ext_pedal >= EXT_CLUTCH_SHIFT_THRESHOLD;
+    if eff_clutch_mode == ClutchMode::Manual && target != 0 && !clutch_for_shift {
         st.grind_until = now.saturating_add(GRIND_FLASH_MS);
-        return;
+        return (st.gear, false);
     }
 
     let was_upshift = st.gear >= 1 && target > st.gear;
@@ -5588,7 +5637,7 @@ fn try_shift(g: &Game<'_>, state: &Rc<RefCell<State>>, delta: i8) {
     st.last_shift_ms = now;
     st.action_shifted_this_tick = true;
     st.stall_accum_ms = 0;
-    let apply_shift_cut = should_apply_shift_cut(was_upshift, st.shift_throttle_cut);
+    let apply_shift_cut = !clutch_held && should_apply_shift_cut(was_upshift, st.shift_throttle_cut);
     if apply_shift_cut {
         st.shift_cut_until = now.saturating_add(SHIFT_CUT_MS);
         HOOK_SHIFT_CUT_UNTIL_MS.store(st.shift_cut_until, Ordering::Relaxed);
@@ -5621,6 +5670,101 @@ fn try_shift(g: &Game<'_>, state: &Rc<RefCell<State>>, delta: i8) {
             HOOK_MODE.store(HOOK_MODE_LOCKED_GEAR, Ordering::Release);
         }
     }
+    (st.gear, true)
+}
+
+/// v0.4.22: Direct gear selection (`-1` = R, `0` = N, `1..=8` = forward gear) for H-pattern
+/// shifters and wheel mods via `set_gear`. Intentionally skips the 45 ms paddle debounce so
+/// rapid physical `1 -> N -> 2` gate transitions never get dropped and leave the car in Neutral.
+fn try_set_gear(g: &Game<'_>, state: &Rc<RefCell<State>>, requested: i8) -> (i8, bool) {
+    let now = sys::now_ms();
+    if bus::any_menu_blocking(now) {
+        return (state.try_borrow().map(|st| st.gear).unwrap_or(0), false);
+    }
+    let Ok(mut st) = state.try_borrow_mut() else {
+        return (0, false);
+    };
+    if !st.enabled {
+        return (st.gear, false);
+    }
+    let Ok(me) = g.player() else { return (st.gear, false) };
+    let Ok(Some(veh)) = me.vehicle() else { return (st.gear, false) };
+    let Some(info) = check_ground_vehicle(g, &me, &veh, &mut st) else {
+        return (st.gear, false);
+    };
+    st.top_gear = info.top_gear;
+    st.rev_idx = info.rev_idx;
+    st.first_fwd_idx = info.first_fwd_idx;
+
+    if st.is_auto() {
+        st.auto_sel = auto_sel_from_h_shifter(requested);
+        st.gear = auto_sel_gear(st.auto_sel, &info);
+        HOOK_LOGICAL_GEAR.store(st.gear as i32, Ordering::Relaxed);
+        HOOK_AUTO_SEL.store(st.auto_sel as u8, Ordering::Relaxed);
+        st.last_shift_ms = now;
+        st.action_shifted_this_tick = true;
+        st.stall_accum_ms = 0;
+        return (st.gear, true);
+    }
+
+    let target = requested.clamp(-1, st.top_gear);
+    if target == st.gear {
+        return (st.gear, true);
+    }
+
+    let driver_armed = note_driver_armed(now, game_says_armed(g, &me));
+    let armed_block = armed_clutch_block(st.auto_clutch_armed, st.ctrl_clutch, driver_armed);
+    let eff_clutch_mode = effective_clutch_mode(st.clutch_mode, st.auto_clutch_armed, driver_armed);
+    let pad_state = pad::read_game_pad(now);
+    let ext_pedal = ext_clutch_pedal_now(now);
+    let clutch_held = (ext_pedal >= EXT_CLUTCH_DISENGAGE_THRESHOLD)
+        || (!(armed_block || HOOK_CLUTCH_PRESS_IGNORED.load(Ordering::Acquire))
+            && st.is_clutch_held(g, now, pad_state.buttons));
+    let clutch_for_shift = clutch_held || ext_pedal >= EXT_CLUTCH_SHIFT_THRESHOLD;
+    if eff_clutch_mode == ClutchMode::Manual && target != 0 && !clutch_for_shift {
+        st.grind_until = now.saturating_add(GRIND_FLASH_MS);
+        return (st.gear, false);
+    }
+
+    let was_upshift = st.gear >= 1 && target > st.gear;
+    let was_downshift = target >= 1 && target < st.gear;
+    st.gear = target;
+    HOOK_LOGICAL_GEAR.store(target as i32, Ordering::Relaxed);
+    st.last_shift_ms = now;
+    st.action_shifted_this_tick = true;
+    st.stall_accum_ms = 0;
+    let apply_shift_cut = !clutch_held && should_apply_shift_cut(was_upshift, st.shift_throttle_cut);
+    if apply_shift_cut {
+        st.shift_cut_until = now.saturating_add(SHIFT_CUT_MS);
+        HOOK_SHIFT_CUT_UNTIL_MS.store(st.shift_cut_until, Ordering::Relaxed);
+    }
+    if was_downshift {
+        st.downshift_surge_until = now.saturating_add(DOWNSHIFT_SURGE_MS);
+    }
+    if target != 0 && st.clutch_latch_until > now {
+        st.clutch_latch_until = now.saturating_add(120);
+        HOOK_CLUTCH_LATCH_UNTIL_MS.store(st.clutch_latch_until, Ordering::Relaxed);
+    }
+
+    if st.active_trans == info.ptr {
+        if target == 0 || apply_shift_cut || clutch_held {
+            let free_rev_active = target == 0 || clutch_held;
+            if !free_rev_active {
+                HOOK_FREE_REV_OMEGA_BITS.store(0, Ordering::Relaxed);
+            }
+            HOOK_FREE_REV_ACTIVE.store(free_rev_active, Ordering::Release);
+            HOOK_MODE.store(HOOK_MODE_DISENGAGED, Ordering::Release);
+            publish_ctrl_override(CTRL_OVERRIDE_THROTTLE_ONLY, 0.0, 0.0);
+        } else {
+            HOOK_FREE_REV_ACTIVE.store(false, Ordering::Release);
+            HOOK_FREE_REV_THROTTLE_BITS.store(0, Ordering::Relaxed);
+            HOOK_FREE_REV_OMEGA_BITS.store(0, Ordering::Relaxed);
+            HOOK_TARGET_GEAR.store(st.engine_gear_index(target), Ordering::Relaxed);
+            HOOK_IS_REVERSE.store(target < 0, Ordering::Relaxed);
+            HOOK_MODE.store(HOOK_MODE_LOCKED_GEAR, Ordering::Release);
+        }
+    }
+    (st.gear, true)
 }
 
 fn shift_to_neutral(g: &Game<'_>, state: &Rc<RefCell<State>>) {
@@ -5978,6 +6122,58 @@ fn effective_controller_clutch(configured: ControllerClutch, armed_block: bool) 
     } else {
         configured
     }
+}
+
+/// v0.4.22 pure: maps an H-pattern shifter gate (`-1`=R, `0`=N, `1..=8`) to an Automatic
+/// selector position when the player is in Automatic P/R/N/D/2/1 mode.
+fn auto_sel_from_h_shifter(gear: i8) -> AutoSel {
+    match gear {
+        g if g < 0 => AutoSel::R,
+        0 => AutoSel::N,
+        1 => AutoSel::L1,
+        2 => AutoSel::L2,
+        _ => AutoSel::D,
+    }
+}
+
+/// v0.4.22 pure: resolves fresh external analog clutch pedal depression (`0.0` = released,
+/// `1.0` = floored). Automatically expires to `0.0` after `EXT_CLUTCH_TTL_MS` so unloading a
+/// wheel mod can never leave the clutch stuck depressed.
+fn ext_clutch_pedal_at(now_ms: u64, stamp_ms: u64, bits: u32) -> f32 {
+    if stamp_ms == 0 || now_ms.saturating_sub(stamp_ms) > EXT_CLUTCH_TTL_MS {
+        return 0.0;
+    }
+    let v = f32::from_bits(bits);
+    if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }
+}
+
+fn ext_clutch_pedal_now(now_ms: u64) -> f32 {
+    let stamp = HOOK_EXT_CLUTCH_MS.load(Ordering::Acquire);
+    let bits = HOOK_EXT_CLUTCH_BITS.load(Ordering::Relaxed);
+    ext_clutch_pedal_at(now_ms, stamp, bits)
+}
+
+/// v0.4.22 pure: converts analog clutch pedal depression (`0.0` = released, `1.0` = floored)
+/// into `CTransmission::clutch` engagement (`1.0` = fully coupled, `0.0` = fully disengaged).
+/// Below `EXT_CLUTCH_BITE_START` (10%) returns `1.0` (zero change for non-wheel players).
+fn analog_clutch_engagement(pedal: f32) -> f32 {
+    let p = if pedal.is_finite() { pedal.clamp(0.0, 1.0) } else { 0.0 };
+    if p <= EXT_CLUTCH_BITE_START {
+        1.0
+    } else if p >= EXT_CLUTCH_DISENGAGE_THRESHOLD {
+        0.0
+    } else {
+        let span = EXT_CLUTCH_DISENGAGE_THRESHOLD - EXT_CLUTCH_BITE_START;
+        let t = ((p - EXT_CLUTCH_BITE_START) / span).clamp(0.0, 1.0);
+        (1.0 - t * 0.95).clamp(0.05, 1.0)
+    }
+}
+
+fn set_ext_clutch_raw(now_ms: u64, amount: f32) -> (f32, bool) {
+    let p = if amount.is_finite() { amount.clamp(0.0, 1.0) } else { 0.0 };
+    HOOK_EXT_CLUTCH_BITS.store(p.to_bits(), Ordering::Relaxed);
+    HOOK_EXT_CLUTCH_MS.store(if p > 0.0 { now_ms.max(1) } else { 0 }, Ordering::Release);
+    (analog_clutch_engagement(p), p >= EXT_CLUTCH_DISENGAGE_THRESHOLD)
 }
 
 /// Pure hold-to-clutch evaluator with `Auto-Clutch While Armed` override support.
@@ -7455,15 +7651,22 @@ fn simulation_tick(g: &Game<'_>, state: &Rc<RefCell<State>>) -> Result<Flow> {
         suppress_controller_conflicts_raw(eff_ctrl_preset, suppress_up, suppress_down, eff_ctrl_clutch, ctx);
         (up_e, down_e)
     };
-    let clutch_held = if menu_blocking
-        || armed_block
-        || auto_mode
-        || HOOK_CLUTCH_PRESS_IGNORED.load(Ordering::Acquire)
-    {
+    let ext_pedal = if menu_blocking || auto_mode {
+        0.0
+    } else {
+        ext_clutch_pedal_now(now)
+    };
+    let ext_clutch_disengaged = ext_pedal >= EXT_CLUTCH_DISENGAGE_THRESHOLD;
+    let clutch_held = if menu_blocking || auto_mode {
+        false
+    } else if ext_clutch_disengaged {
+        true
+    } else if armed_block || HOOK_CLUTCH_PRESS_IGNORED.load(Ordering::Acquire) {
         false
     } else {
         st.is_clutch_held(g, now, pad_state.buttons)
     };
+    let clutch_for_shift = clutch_held || (!menu_blocking && !auto_mode && ext_pedal >= EXT_CLUTCH_SHIFT_THRESHOLD);
 
     let kb_up_any_down =
         kb_preset_up_now || st.shift_up_keys.iter().any(|&k| kb.is_down(k));
@@ -7567,7 +7770,7 @@ fn simulation_tick(g: &Game<'_>, state: &Rc<RefCell<State>>) -> Result<Flow> {
                 if target == st.gear {
                     break;
                 }
-                if eff_clutch_mode == ClutchMode::Manual && target != 0 && !clutch_held {
+                if eff_clutch_mode == ClutchMode::Manual && target != 0 && !clutch_for_shift {
                     st.grind_until = now.saturating_add(GRIND_FLASH_MS);
                     break;
                 }
@@ -7595,7 +7798,7 @@ fn simulation_tick(g: &Game<'_>, state: &Rc<RefCell<State>>) -> Result<Flow> {
         if !physics_ctrl_active {
             poll_range_split_raw(now, auto_mode, st.ctrl_preset, pad_state.buttons);
         }
-        apply_range_split_presses(&mut st, now, clutch_held, eff_clutch_mode, auto_mode);
+        apply_range_split_presses(&mut st, now, clutch_for_shift, eff_clutch_mode, auto_mode);
         // v0.4.20: mode-cycle pad presses cycle `range_policy` (Auto / Off / Range / Splitter / Both).
         let cycles = range::RS_PENDING_CYCLE.swap(0, Ordering::AcqRel);
         if cycles > 0 && st.enabled {
@@ -7705,10 +7908,12 @@ fn simulation_tick(g: &Game<'_>, state: &Rc<RefCell<State>>) -> Result<Flow> {
     HOOK_ENGINE_OFF.store(false, Ordering::Relaxed);
 
     // Manual clutch stall check: releasing clutch in gear at near-zero speed with no throttle.
+    // Feathering an analog wheel clutch pedal past `EXT_CLUTCH_STALL_RELIEF` (35%) prevents stalls.
     if eff_clutch_mode == ClutchMode::Manual
         && st.stall_engine
         && st.gear != 0
         && !clutch_held
+        && ext_pedal < EXT_CLUTCH_STALL_RELIEF
         && fwd_speed.abs() < 1.35
         && throttle_in < 0.12
     {
@@ -8938,6 +9143,104 @@ fn register(m: &mut Mod) {
             cycle_range_mode(g, &s);
             Ok(())
         });
+    }
+
+    // v0.4.22: Cross-mod exports (`viper-manual-transmission`) for Universal Wheel & Pedals and
+    // any future wheel, H-pattern shifter, pedal, or telemetry mod.
+    {
+        let s = Rc::clone(&state);
+        m.export("shift_up", "() -> (gear: int, ok: bool): shift up one gear", move |g, _args| {
+            let (gear, ok) = try_shift_result(g, &s, 1);
+            Ok(bus::Args::new().with(gear as i64).with(ok))
+        });
+    }
+    {
+        let s = Rc::clone(&state);
+        m.export("shift_down", "() -> (gear: int, ok: bool): shift down one gear", move |g, _args| {
+            let (gear, ok) = try_shift_result(g, &s, -1);
+            Ok(bus::Args::new().with(gear as i64).with(ok))
+        });
+    }
+    {
+        let s = Rc::clone(&state);
+        m.export(
+            "set_gear",
+            "(gear: int) -> (gear: int, ok: bool): select gear directly (-1=R, 0=N, 1..8)",
+            move |g, args| {
+                let req = args.int(0).unwrap_or(0).clamp(-1, 8) as i8;
+                let (gear, ok) = try_set_gear(g, &s, req);
+                Ok(bus::Args::new().with(gear as i64).with(ok))
+            },
+        );
+    }
+    {
+        m.export(
+            "set_clutch",
+            "(amount: float) -> (engaged: float, disengaged: bool): set analog clutch pedal (0.0..1.0)",
+            move |_g, args| {
+                let amount = args.float(0).unwrap_or(0.0) as f32;
+                let now = sys::now_ms();
+                let (engaged, disengaged) = if bus::any_menu_blocking(now) {
+                    set_ext_clutch_raw(now, 0.0)
+                } else {
+                    set_ext_clutch_raw(now, amount)
+                };
+                Ok(bus::Args::new().with(engaged).with(disengaged))
+            },
+        );
+    }
+    {
+        let s = Rc::clone(&state);
+        m.export(
+            "toggle_mode",
+            "() -> (mode: str): toggle Manual / Automatic P/R/N/D/2/1 mode",
+            move |g, _args| {
+                toggle_trans_mode(g, &s);
+                let mode = s
+                    .try_borrow()
+                    .map(|st| if st.is_auto() { "auto" } else { "manual" })
+                    .unwrap_or("manual");
+                Ok(bus::Args::new().with(mode))
+            },
+        );
+    }
+    {
+        m.export("toggle_range", "() -> (ok: bool): toggle High/Low range box", move |_g, _args| {
+            let ok = !bus::any_menu_blocking(sys::now_ms());
+            if ok {
+                range::queue_key_press(true);
+            }
+            Ok(bus::Args::new().with(ok))
+        });
+    }
+    {
+        m.export("toggle_splitter", "() -> (ok: bool): toggle High/Low splitter", move |_g, _args| {
+            let ok = !bus::any_menu_blocking(sys::now_ms());
+            if ok {
+                range::queue_key_press(false);
+            }
+            Ok(bus::Args::new().with(ok))
+        });
+    }
+    {
+        let s = Rc::clone(&state);
+        m.export(
+            "get_state",
+            "() -> (enabled: bool, gear: int, top_gear: int, mode: str, clutch_mode: str): read live state",
+            move |_g, _args| {
+                let Ok(st) = s.try_borrow() else {
+                    return Ok(bus::Args::new().with(false).with(0i64).with(6i64).with("manual").with("auto"));
+                };
+                let mode = if st.is_auto() { "auto" } else { "manual" };
+                let clutch = if st.clutch_mode == ClutchMode::Manual { "manual" } else { "auto" };
+                Ok(bus::Args::new()
+                    .with(st.enabled)
+                    .with(st.gear as i64)
+                    .with(st.top_gear as i64)
+                    .with(mode)
+                    .with(clutch))
+            },
+        );
     }
 
     // Startup hook: install real CTransmission::Update & VehicleControl_SetChannel hooks,
@@ -10840,5 +11143,54 @@ mod tests {
         assert!(!lift_off_pop_step(&mut armed, &mut last, 1450, false, 0.0, 0.8));
         assert!(!armed);
         assert!(!lift_off_pop_step(&mut armed, &mut last, 1500, true, 0.0, 0.8));
+    }
+
+    #[test]
+    fn v0422_analog_clutch_engagement_curve_and_ttl_expiry() {
+        // Released or within 10% deadband -> 1.0 (fully coupled, zero effect on keyboard/pad users).
+        assert_eq!(analog_clutch_engagement(0.0), 1.0);
+        assert_eq!(analog_clutch_engagement(0.08), 1.0);
+        assert_eq!(analog_clutch_engagement(0.10), 1.0);
+        assert_eq!(analog_clutch_engagement(f32::NAN), 1.0);
+        assert_eq!(analog_clutch_engagement(-0.5), 1.0);
+
+        // Bite zone (10%..70%): strictly monotonic slip from 1.0 down toward 0.05.
+        let bite_low = analog_clutch_engagement(0.25);
+        let bite_mid = analog_clutch_engagement(0.40);
+        let bite_hi = analog_clutch_engagement(0.65);
+        assert!(bite_low < 1.0 && bite_low > bite_mid);
+        assert!(bite_mid > bite_hi && bite_hi >= 0.05);
+
+        // Past disengage threshold (70%+) -> fully open (0.0).
+        assert_eq!(analog_clutch_engagement(0.70), 0.0);
+        assert_eq!(analog_clutch_engagement(1.0), 0.0);
+        assert_eq!(analog_clutch_engagement(1.5), 0.0);
+
+        // TTL expiry prevents stuck clutch if wheel mod unloads or stops updating.
+        let bits = 0.85f32.to_bits();
+        assert_eq!(ext_clutch_pedal_at(1200, 0, bits), 0.0);
+        assert!((ext_clutch_pedal_at(1200, 1000, bits) - 0.85).abs() < 1e-6);
+        assert!((ext_clutch_pedal_at(1500, 1000, bits) - 0.85).abs() < 1e-6);
+        assert_eq!(ext_clutch_pedal_at(1501, 1000, bits), 0.0);
+
+        // Atomic write/read helper.
+        let (eng, dis) = set_ext_clutch_raw(2000, 0.80);
+        assert_eq!(eng, 0.0);
+        assert!(dis);
+        assert!((ext_clutch_pedal_now(2100) - 0.80).abs() < 1e-6);
+        let (eng2, dis2) = set_ext_clutch_raw(2200, 0.0);
+        assert_eq!(eng2, 1.0);
+        assert!(!dis2);
+        assert_eq!(ext_clutch_pedal_now(2200), 0.0);
+    }
+
+    #[test]
+    fn v0422_h_shifter_maps_auto_selector_cleanly() {
+        assert_eq!(auto_sel_from_h_shifter(-1), AutoSel::R);
+        assert_eq!(auto_sel_from_h_shifter(0), AutoSel::N);
+        assert_eq!(auto_sel_from_h_shifter(1), AutoSel::L1);
+        assert_eq!(auto_sel_from_h_shifter(2), AutoSel::L2);
+        assert_eq!(auto_sel_from_h_shifter(3), AutoSel::D);
+        assert_eq!(auto_sel_from_h_shifter(6), AutoSel::D);
     }
 }
