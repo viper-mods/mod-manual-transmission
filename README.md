@@ -5,6 +5,32 @@ Full manual transmission for GTA VI: real gearbox shifting, clutch with stall si
 A [VIper](https://github.com/viper-community/viper) mod for GTA VI. Install it from the mod store
 in the VIper launcher.
 
+## Controls
+
+**Keyboard** (works out of the box):
+
+- `PageUp` / `PageDown`: shift up / down
+- `End`: switch between Manual and Automatic
+
+You start in Manual with the Auto clutch, so you don't need a clutch to shift.
+
+**Controller** (off by default): controller shifting starts as "Off (Key Bindings Only)". To turn it
+on, open the mod menu and go to **Controller Buttons → Controller Shift Preset**, then pick
+**B (Up) · X (Down)** (Circle / Square on PlayStation), **LB / RB** (L1 / R1) or **D-Pad Up / Down**.
+The LB / RB preset pauses while you have a weapon out, because those buttons aim and fire.
+
+**Clutch on L1 / R1**: holding L1 / R1 (LB / RB) is the clutch, not shifting. It only does anything
+when **Clutch → Clutch Mode** is **Manual** and a button is set under **Controller Buttons →
+Controller Clutch**. The default is the Auto clutch, so you never need to hold anything.
+
+**Opening the mod menu**: the VIper launcher gives the menu the next free key from `F5`–`F12` (or a
+key chord such as `Shift+F5` when those are taken). See **VIper Launcher → Mods → Manual
+Transmission → Key Bindings** for your key; you can rebind every key there too. On a controller,
+hold **View + D-pad Down** to open the VIper mods picker and choose **Manual Transmission**.
+
+**Config**: there is no `.ini`. Settings are saved when you change them in the menu, and key
+bindings live in `mods\viper_manual_transmission.toml` inside your game folder.
+
 ## Building
 
 ```sh
