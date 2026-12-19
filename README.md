@@ -1,6 +1,6 @@
 # Manual Transmission
 
-Full manual transmission for GTA VI: real gearbox shifting, clutch with stall simulation, an automatic P/R/N/D/2/1 mode, per-vehicle Range / Splitter / Jake Brake auto-assignment and per-car shop upgrades (saved by model + license plate), a gear & RPM HUD, and Patient Traffic (beta: AI cars wait behind your stopped car instead of overtaking or bumping it). The HUD movie is built from `movie/` (see `movie/build.sh`).
+Full manual transmission for GTA VI: real gearbox shifting, clutch with stall simulation, an automatic P/R/N/D/2/1 mode, per-vehicle Range / Splitter / Jake Brake auto-assignment and per-car shop upgrades (saved by model + license plate), and a gear & RPM HUD. The HUD movie is built from `movie/` (see `movie/build.sh`).
 
 A [VIper](https://github.com/viper-community/viper) mod for GTA VI. Install it from the mod store
 in the VIper launcher.
@@ -27,12 +27,6 @@ Controller Clutch**. The default is the Auto clutch, so you never need to hold a
 key chord such as `Shift+F5` when those are taken). See **VIper Launcher → Mods → Manual
 Transmission → Key Bindings** for your key; you can rebind every key there too. On a controller,
 hold **View + D-pad Down** to open the VIper mods picker and choose **Manual Transmission**.
-
-**Patient Traffic (beta)**: open the mod menu, go to **Traffic (beta)** and turn on **Patient
-Traffic Behind You**. AI cars that queue behind your stopped car then wait like they do behind AI
-traffic (red lights, stop signs, jams) instead of overtaking you or nudging into you. **Their
-Patience** sets how long they wait before they may go around. It works with the gearbox switched
-off, so you can use it on its own.
 
 **Config**: there is no `.ini`. Settings are saved when you change them in the menu, and key
 bindings live in `mods\viper_manual_transmission.toml` inside your game folder.

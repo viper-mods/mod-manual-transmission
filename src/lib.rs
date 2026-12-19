@@ -52,7 +52,6 @@ use viper_rt::ui::{self, Arg as MovieArg};
 
 mod probe;
 mod range;
-mod traffic;
 
 viper::register!(register);
 
@@ -682,7 +681,6 @@ const PAGE_SOUND: u32 = 4;
 const PAGE_HUD: u32 = 5;
 const PAGE_DEBUG: u32 = 6;
 const PAGE_SHOP: u32 = 7;
-const PAGE_TRAFFIC: u32 = 8;
 
 /// One setting (or action) row of the menu; where it sits is [`page_items`]'s business, so a row
 /// keeps its handler and its saved key wherever it is shown.
@@ -725,18 +723,15 @@ enum Item {
     JakeBrake,
     JakeStrength,
     JakeSound,
-    TrafficPatient,
-    TrafficPatience,
 }
 
 /// The group pages listed on the main page, in order: `(page, title)`.
-const GROUPS: [(u32, &str); 7] = [
+const GROUPS: [(u32, &str); 6] = [
     (PAGE_GEARBOX, "Gearbox & Shifting"),
     (PAGE_CLUTCH, "Clutch"),
     (PAGE_CONTROLLER, "Controller Buttons"),
     (PAGE_SOUND, "Sound & Effects"),
     (PAGE_HUD, "HUD / Tachometer"),
-    (PAGE_TRAFFIC, "Traffic (beta)"),
     (PAGE_DEBUG, "Debug"),
 ];
 
@@ -776,7 +771,6 @@ fn page_items(page: u32) -> &'static [Item] {
         PAGE_CONTROLLER => &[Item::CtrlPreset, Item::CtrlClutch, Item::RangePad, Item::SplitPad, Item::CyclePad],
         PAGE_SOUND => &[Item::FreeRevPops, Item::JakeSound, Item::RollCoal, Item::SmokeIntensity],
         PAGE_HUD => &[Item::ShowHud, Item::SpeedUnits],
-        PAGE_TRAFFIC => &[Item::TrafficPatient, Item::TrafficPatience],
         PAGE_DEBUG => &[Item::ResetNeutral, Item::ProbeControls, Item::Status],
         _ => &[],
     }
@@ -4595,11 +4589,6 @@ impl State {
         self.auto_clutch_armed = s.get_bool("mt.auto_clutch_armed").unwrap_or(true);
         HOOK_AUTO_CLUTCH_ARMED.store(self.auto_clutch_armed, Ordering::Relaxed);
         self.show_hud = s.get_bool("mt.hud").unwrap_or(true);
-        traffic::ENABLED.store(s.get_bool("traffic.patient").unwrap_or(false), Ordering::Relaxed);
-        traffic::PATIENCE_S.store(
-            s.get_i64("traffic.patience_s").map_or(60, |v| v.clamp(0, 3_600) as u32),
-            Ordering::Relaxed,
-        );
         self.speed_units = SpeedUnits::from_i64(s.get_i64("mt.units").unwrap_or(0));
         HOOK_HUD_SPEED_UNITS.store(self.speed_units as u8, Ordering::Relaxed);
         self.rev_limiter = s.get_bool("mt.rev_limiter").unwrap_or(true);
@@ -4904,8 +4893,6 @@ impl State {
         let _ = s.set("mt.range_pad", self.range_pad as i64);
         let _ = s.set("mt.splitter_pad", self.split_pad as i64);
         let _ = s.set("mt.range_mode_pad", self.cycle_pad as i64);
-        let _ = s.set("traffic.patient", traffic::ENABLED.load(Ordering::Relaxed));
-        let _ = s.set("traffic.patience_s", i64::from(traffic::PATIENCE_S.load(Ordering::Relaxed)));
     }
 
     /// v0.4.20: buys and installs `target` (`RS_RANGE`, `RS_SPLIT`, or `RS_BOTH`) on the active
@@ -8527,11 +8514,6 @@ impl MtMenu {
                     } else {
                         "While holding or aiming a weapon (LB): Auto Clutch, clutch input ignored, drive-by aim/fire/reload never blocked (the LB/RB shift preset pauses while armed). Off: RB/LB still never work as the clutch while armed"
                     }),
-            Item::TrafficPatient => Row::toggle("Patient Traffic Behind You", traffic::ENABLED.load(Ordering::Relaxed))
-                    .description("AI cars queued behind your stopped car wait like they wait behind another AI car (red lights, stop signs, jams) instead of pulling around you or nudging into you. Works with the gearbox on or off"),
-            Item::TrafficPatience => Row::action("Their Patience")
-                    .detail(traffic::patience_label(traffic::PATIENCE_S.load(Ordering::Relaxed)))
-                    .description("How long they wait behind you before they may go around (so a car you leave parked in a lane does not block the road forever)"),
             Item::ShowHud => Row::toggle("Show Gear & RPM HUD", st.show_hud)
                     .description("Bottom-right Scaleform gear, live CEngine tachometer, and speed overlay"),
             Item::SpeedUnits => Row::action("Speed Units")
@@ -8882,9 +8864,6 @@ impl MenuHandler for MtMenu {
                     Some(Item::StallEngine) => {
                         st.stall_engine = on;
                     }
-                    Some(Item::TrafficPatient) => {
-                        traffic::ENABLED.store(on, Ordering::Relaxed);
-                    }
                     Some(Item::FreeRevPops) => {
                         st.free_rev_pops = on;
                         st.pop_armed = false;
@@ -9033,10 +9012,6 @@ impl MenuHandler for MtMenu {
                     }
                     Some(Item::JakeSound) => {
                         st.jake_sound = !st.jake_sound;
-                    }
-                    Some(Item::TrafficPatience) => {
-                        let next = traffic::next_patience(traffic::PATIENCE_S.load(Ordering::Relaxed));
-                        traffic::PATIENCE_S.store(next, Ordering::Relaxed);
                     }
                     Some(Item::SplitPad) => {
                         st.split_pad = st
@@ -9300,14 +9275,6 @@ fn register(m: &mut Mod) {
             }
             sync_tick_task(g, &s);
             PROBE_CONTROLS.store(probe_on, Ordering::Relaxed);
-            // Patient Traffic: its own ~2 Hz tick, independent of the gearbox switch.
-            {
-                let mut t = traffic::Traffic::default();
-                g.every(500, move |g| {
-                    traffic::run(g, &mut t);
-                    Ok(Flow::Continue)
-                });
-            }
             {
                 let mut p = probe::Probe::new();
                 let ws = Rc::clone(&s);
@@ -9503,9 +9470,9 @@ mod tests {
             Item::GearboxShop, Item::BuyRange, Item::BuySplitter, Item::BuyBoth, Item::BuyJakeBrake,
             Item::RemoveUpgrade, Item::RemoveJakeBrake,
             Item::RangeNoClutch, Item::RangePad, Item::SplitPad, Item::CyclePad, Item::JakeBrake,
-            Item::JakeStrength, Item::JakeSound, Item::TrafficPatient, Item::TrafficPatience,
+            Item::JakeStrength, Item::JakeSound,
         ];
-        let pages = [PAGE_MAIN, PAGE_GEARBOX, PAGE_SHOP, PAGE_CLUTCH, PAGE_CONTROLLER, PAGE_SOUND, PAGE_HUD, PAGE_TRAFFIC, PAGE_DEBUG];
+        let pages = [PAGE_MAIN, PAGE_GEARBOX, PAGE_SHOP, PAGE_CLUTCH, PAGE_CONTROLLER, PAGE_SOUND, PAGE_HUD, PAGE_DEBUG];
         for item in all {
             let n: usize = pages.iter().map(|&p| page_items(p).iter().filter(|&&i| i == item).count()).sum();
             assert_eq!(n, 1, "{item:?} shown {n} times");

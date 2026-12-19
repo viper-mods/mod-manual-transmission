@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.4.23-beta.2
+
+- Reverted the traffic experiment of 0.4.23-beta.1, moved to its own mod, Patient Traffic. This
+  beta is exactly 0.4.22.
+
 ## v0.4.23-beta.1
 
 - **New (beta): Patient Traffic Behind You** (menu: Traffic (beta), off by default). AI cars that
